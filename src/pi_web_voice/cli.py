@@ -10,7 +10,9 @@ from pathlib import Path
 from local_speech_server.tts.engines import parse_engine_id, tts_engine_ids
 
 from pi_web_voice.bridge import StaticUpstreamBridge
+from pi_web_voice.docker_auth import DockerSandboxAuthManager
 from pi_web_voice.gateway import create_pi_web_gateway
+from pi_web_voice.sandbox_bridge import DEFAULT_PI_WEB_SANDBOX_PORT, SandboxPiWebBridge
 from pi_web_voice.security import validate_bind_security
 from pi_web_voice.state import VoiceGatewayState
 
@@ -21,9 +23,20 @@ def build_parser() -> argparse.ArgumentParser:
         description="Reverse-proxy @agegr/pi-web with local EN/DE/RU Voice Dock controls.",
     )
     parser.add_argument(
+        "--sandbox",
+        default=os.environ.get("PI_WEB_SANDBOX") or None,
+        help="Docker Sandbox name running @agegr/pi-web (managed via `sbx exec` + `sbx port publish`)",
+    )
+    parser.add_argument(
+        "--sandbox-port",
+        type=int,
+        default=int(os.environ.get("PI_WEB_SANDBOX_PORT", str(DEFAULT_PI_WEB_SANDBOX_PORT))),
+        help=f"Port for @agegr/pi-web inside the sandbox (default: {DEFAULT_PI_WEB_SANDBOX_PORT})",
+    )
+    parser.add_argument(
         "--pi-web-url",
-        default=os.environ.get("PI_WEB_URL", "http://127.0.0.1:30141"),
-        help="Upstream @agegr/pi-web base URL (default: $PI_WEB_URL or http://127.0.0.1:30141)",
+        default=os.environ.get("PI_WEB_URL") or None,
+        help="External @agegr/pi-web base URL (overrides --sandbox; default: http://127.0.0.1:30141)",
     )
     parser.add_argument(
         "--host",
@@ -71,6 +84,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--voices-dir", type=Path, default=None)
     parser.add_argument("--settings-file", type=Path, default=None)
+    parser.add_argument(
+        "--system-prompt-file",
+        type=Path,
+        default=None,
+        help="Optional text file synced into ~/.pi/agent/APPEND_SYSTEM.md in --sandbox mode",
+    )
     parser.add_argument("--title", default="Pi Web Voice")
     return parser
 
@@ -89,6 +108,8 @@ def main(argv: list[str] | None = None) -> None:
     if warning:
         print(warning, file=sys.stderr, flush=True)
 
+    use_sandbox = bool(args.sandbox and not args.pi_web_url)
+    docker_auth = DockerSandboxAuthManager(sandbox_name=args.sandbox) if use_sandbox else None
     state = VoiceGatewayState(
         stt_model=args.stt_model,
         stt_device=args.stt_device,
@@ -96,13 +117,35 @@ def main(argv: list[str] | None = None) -> None:
         voices_dir=args.voices_dir,
         speech_server_url=args.speech_server_url,
         settings_path=args.settings_file,
+        system_prompt_file=args.system_prompt_file,
         display_name=args.title,
+        sandbox=args.sandbox or "",
+        docker_auth=docker_auth,
     )
-    bridge = StaticUpstreamBridge(args.pi_web_url)
+
+    bridge: SandboxPiWebBridge | StaticUpstreamBridge
+    if use_sandbox:
+        allowed_hosts = tuple(dict.fromkeys(("127.0.0.1", "localhost", args.host)))
+        bridge = SandboxPiWebBridge(
+            sandbox=args.sandbox,
+            sandbox_port=args.sandbox_port,
+            app_name=args.title,
+            allowed_hosts=allowed_hosts,
+            docker_auth=docker_auth,
+            system_prompt_getter=state.get_system_prompt,
+        )
+        bridge.start_async()
+    else:
+        upstream_url = args.pi_web_url or "http://127.0.0.1:30141"
+        bridge = StaticUpstreamBridge(upstream_url)
+
     app = create_pi_web_gateway(state, bridge, auth_token=args.auth_token)
 
     print(f"pi-web-voice gateway: http://{args.host}:{args.port}")
-    print(f"  Upstream pi-web : {args.pi_web_url}")
+    if use_sandbox:
+        print(f"  Upstream pi-web : Docker Sandbox '{args.sandbox}' (port {args.sandbox_port})")
+    else:
+        print(f"  Upstream pi-web : {args.pi_web_url or 'http://127.0.0.1:30141'}")
     if args.speech_server_url:
         print(f"  Speech server   : {args.speech_server_url}")
     else:
@@ -115,8 +158,8 @@ def main(argv: list[str] | None = None) -> None:
     try:
         uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
     finally:
-        state.close()
         bridge.close()
+        state.close()
 
 
 if __name__ == "__main__":

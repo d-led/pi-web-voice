@@ -77,12 +77,17 @@ class VoiceGatewayState:
         tts_dir: Path | None = None,
         display_name: str = "Pi Web Voice",
         instance_id: str = "default",
+        sandbox: str = "",
         transcriber: Any | None = None,
         speaker: Any | None = None,
         hf_auth: HfModelAccessManager | None = None,
         docker_auth: Any | None = None,
     ) -> None:
-        self.settings = GatewayIdentity(instance_id=instance_id, display_name=display_name)
+        self.settings = GatewayIdentity(
+            instance_id=instance_id,
+            display_name=display_name,
+            sandbox=sandbox,
+        )
         resolved_voices = Path(voices_dir) if voices_dir is not None else default_voices_dir()
         if transcriber is not None:
             self.transcriber = transcriber
@@ -130,6 +135,8 @@ class VoiceGatewayState:
 
     def update_sandbox(self, sandbox: str) -> None:
         self.settings.sandbox = sandbox
+        if hasattr(self.docker_auth, "sandbox_name"):
+            self.docker_auth.sandbox_name = sandbox
 
     @property
     def speak_enabled(self) -> bool:

@@ -18,15 +18,27 @@ All microphone audio, speech recognition, and speech synthesis stay strictly on 
 
 ## Quick start
 
+### With a Docker Sandbox (`ghcr.io/zubtsov/my-pi:latest`)
+
 ```bash
-# 1. Start @agegr/pi-web (locally or inside a Docker Sandbox published to 127.0.0.1:30141)
+# 1. Create a sandbox with pre-baked @agegr/pi-web
+sbx create --name my-pi ghcr.io/zubtsov/my-pi:latest .
+
+# 2. Run pi-web-voice connected to the sandbox (manages pi-web, port publishing, sandbox switching & sbx login)
+uvx --from git+https://github.com/zubtsov/pi-web-voice pi-web-voice --sandbox my-pi
+```
+
+### With an external `@agegr/pi-web` URL
+
+```bash
+# 1. Start @agegr/pi-web directly
 npx @agegr/pi-web@latest --port 30141 --no-open
 
 # 2. Run pi-web-voice in front of it
 uvx --from git+https://github.com/zubtsov/pi-web-voice pi-web-voice --pi-web-url http://127.0.0.1:30141
 
 # Or share a running local-speech-server instance:
-pi-web-voice --pi-web-url http://127.0.0.1:30141 --speech-server-url http://127.0.0.1:7900
+pi-web-voice --sandbox my-pi --speech-server-url http://127.0.0.1:7900
 ```
 
 Open `http://127.0.0.1:7860` in Chrome/Edge and allow microphone access.
