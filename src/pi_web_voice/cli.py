@@ -7,7 +7,7 @@ import os
 import sys
 from pathlib import Path
 
-from local_speech_server.tts import parse_engine_id, tts_engine_ids
+from local_speech_server.tts.engines import parse_engine_id, tts_engine_ids
 
 from pi_web_voice.bridge import StaticUpstreamBridge
 from pi_web_voice.gateway import create_pi_web_gateway

@@ -194,3 +194,11 @@ def test_gateway_token_auth(tmp_path):
         assert res.status_code == 200
         assert "wk_auth_token=s3cr3t" in res.headers.get("set-cookie", "")
     state.close()
+
+
+def test_cli_parser_defaults():
+    from pi_web_voice.cli import build_parser
+
+    args = build_parser().parse_args([])
+    assert args.port == 7860
+    assert args.tts_engine == "piper"
