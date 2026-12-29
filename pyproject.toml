@@ -1,0 +1,42 @@
+[project]
+name = "pi-web-voice"
+version = "0.1.0"
+description = "Voice Dock UI extension and local STT/TTS reverse-proxy gateway for @agegr/pi-web"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [
+    { name = "R", email = "zubtsov@github.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "anyio>=4,<5",
+    "httpx>=0.27",
+    "local-speech-server @ git+https://github.com/zubtsov/local-speech-server.git",
+    "python-multipart>=0.0.9",
+    "starlette>=0.40",
+    "uvicorn>=0.30",
+]
+
+[project.scripts]
+pi-web-voice = "pi_web_voice.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.17",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP"]
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"

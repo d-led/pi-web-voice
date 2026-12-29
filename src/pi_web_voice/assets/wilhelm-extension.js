@@ -1,0 +1,1899 @@
+/* Wilhelm Künstlich — Voice Control, Streaming Local TTS & Host Services Extension for Pi Web */
+(() => {
+  if (window.__wkExtensionLoaded) return;
+  window.__wkExtensionLoaded = true;
+
+  const DOCK_POS_STORAGE_KEY = "wk_dock_position_v1";
+  const DOCK_COLLAPSED_KEY = "wk_dock_collapsed_v1";
+
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+  function escapeHtml(value) {
+    return String(value ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  async function apiJson(url, { method = "GET", body, cache } = {}) {
+    const init = { method };
+    if (cache) init.cache = cache;
+    if (body !== undefined) {
+      init.headers = { "Content-Type": "application/json" };
+      init.body = JSON.stringify(body);
+    }
+    const res = await fetch(url, init);
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok, status: res.status, data };
+  }
+
+  async function withBusy(btn, fn) {
+    if (btn && btn.disabled) return;
+    if (btn) btn.disabled = true;
+    try {
+      await fn();
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function populateSelect(selectEl, choices, selectedValue) {
+    if (!selectEl) return;
+    selectEl.innerHTML = "";
+    for (const item of choices || []) {
+      const opt = document.createElement("option");
+      opt.value = item.value;
+      opt.textContent = item.label;
+      if (item.value === selectedValue) opt.selected = true;
+      selectEl.appendChild(opt);
+    }
+  }
+
+  // =========================================================================
+  // 1. Sentence splitter (mirrors speech/text.py for low-latency streaming)
+  // =========================================================================
+  const ABBREV_RE =
+    /(?:^|[\s(])(?:Mr|Mrs|Ms|Dr|Prof|Jr|Sr|St|vs|etc|e\.g|i\.e|Fig|No|Nr|z\.B|d\.h|u\.a|bzw|ca|S|Abs|т\.е|т\.д|т\.п|г|гг|др|см|стр)\.$/i;
+
+  class SentenceSplitter {
+    constructor() {
+      this._buf = "";
+    }
+
+    feed(delta) {
+      if (!delta) return [];
+      this._buf += delta;
+      const out = [];
+      while (true) {
+        const idx = this._findSplit(this._buf);
+        if (idx === -1) break;
+        const piece = this._buf.slice(0, idx).trim();
+        this._buf = this._buf.slice(idx).replace(/^\s+/, "");
+        if (piece) out.push(piece);
+      }
+      return out;
+    }
+
+    flush() {
+      const piece = this._buf.trim();
+      this._buf = "";
+      return piece ? [piece] : [];
+    }
+
+    reset() {
+      this._buf = "";
+    }
+
+    _findSplit(text) {
+      const para = text.indexOf("\n\n");
+      if (para !== -1 && para > 0) return para + 2;
+      const re = /[.!?…]+["')\]»”]*(\s+|$)/g;
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        if (!m[1]) continue;
+        const end = m.index + m[0].length;
+        const candidate = text.slice(0, m.index + m[0].trimEnd().length);
+        if (candidate.length < 3 || ABBREV_RE.test(candidate)) continue;
+        return end;
+      }
+      return -1;
+    }
+  }
+
+  // =========================================================================
+  // 2. Prefetched Local TTS Queue (AbortController, barge-in mute, replay)
+  // =========================================================================
+  class TtsQueue {
+    constructor(onStatus, onPlaybackChange) {
+      this._onStatus = onStatus || (() => {});
+      this._onPlaybackChange = onPlaybackChange || (() => {});
+      this._queue = [];
+      this._playing = false;
+      this._muted = false;
+      this._enabled = true;
+      this._currentAudio = null;
+      this._currentUrl = null;
+      this._controllers = new Set();
+      this._generation = 0;
+      this._fallbackLang = "en";
+      this._voiceChoice = "auto";
+    }
+
+    setConfig({ enabled, voiceChoice, fallbackLang }) {
+      if (typeof enabled === "boolean") {
+        this._enabled = enabled;
+        if (!enabled) this.clear();
+      }
+      if (typeof voiceChoice === "string") this._voiceChoice = voiceChoice;
+      if (typeof fallbackLang === "string" && fallbackLang) this._fallbackLang = fallbackLang;
+    }
+
+    get isPlaying() {
+      return (
+        this._playing &&
+        !this._muted &&
+        Boolean(this._currentAudio && !this._currentAudio.paused)
+      );
+    }
+
+    get hasActiveOrQueued() {
+      return this._playing || this._queue.length > 0;
+    }
+
+    enqueue(text, fallbackLang, { force = false } = {}) {
+      if (!force && !this._enabled) return;
+      const trimmed = String(text || "").trim();
+      if (!trimmed) return;
+      const item = {
+        gen: this._generation,
+        force,
+        text: trimmed,
+        blobPromise: this._fetchAudio(trimmed, fallbackLang || this._fallbackLang),
+      };
+      this._queue.push(item);
+      this._onPlaybackChange();
+      if (!this._playing && !this._muted) void this._drain();
+    }
+
+    replay(sentences, fallbackLang) {
+      this.clear();
+      for (const s of sentences || []) {
+        this.enqueue(s, fallbackLang, { force: true });
+      }
+    }
+
+    playBlobNow(blob) {
+      if (!blob) return;
+      this.clear();
+      this._queue.push({
+        gen: this._generation,
+        force: true,
+        text: "",
+        blobPromise: Promise.resolve(blob),
+      });
+      void this._drain();
+    }
+
+    mute() {
+      this._muted = true;
+      if (this._currentAudio) {
+        try {
+          this._currentAudio.pause();
+        } catch (e) {}
+      }
+      this._onPlaybackChange();
+    }
+
+    unmute() {
+      if (!this._muted) return;
+      this._muted = false;
+      if (this._currentAudio && this._currentAudio.paused && !this._currentAudio.ended) {
+        this._currentAudio.play().catch(() => {});
+        this._onPlaybackChange();
+        return;
+      }
+      if (!this._playing && this._queue.length) void this._drain();
+      this._onPlaybackChange();
+    }
+
+    clear() {
+      this._generation += 1;
+      this._queue.length = 0;
+      this._muted = false;
+      for (const ctrl of this._controllers) {
+        try {
+          ctrl.abort();
+        } catch (e) {}
+      }
+      this._controllers.clear();
+      this._stopCurrentAudio();
+      this._playing = false;
+      this._onPlaybackChange();
+    }
+
+    _stopCurrentAudio() {
+      if (this._currentAudio) {
+        try {
+          this._currentAudio.pause();
+          this._currentAudio.src = "";
+        } catch (e) {}
+        this._currentAudio = null;
+      }
+      if (this._currentUrl) {
+        try {
+          URL.revokeObjectURL(this._currentUrl);
+        } catch (e) {}
+        this._currentUrl = null;
+      }
+    }
+
+    async _fetchAudio(text, fallbackLang) {
+      const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+      if (ctrl) this._controllers.add(ctrl);
+      try {
+        const res = await fetch("/wk/api/tts/synthesize", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: ctrl ? ctrl.signal : undefined,
+          body: JSON.stringify({
+            text,
+            voice: this._voiceChoice,
+            fallback_language: fallbackLang,
+          }),
+        });
+        if (res.status === 204 || !res.ok) return null;
+        const detected = res.headers.get("X-Detected-Language");
+        if (detected) this._fallbackLang = detected;
+        return await res.blob();
+      } catch (e) {
+        return null;
+      } finally {
+        if (ctrl) this._controllers.delete(ctrl);
+      }
+    }
+
+    async _drain() {
+      if (this._playing) return;
+      this._playing = true;
+      this._onPlaybackChange();
+      const startGen = this._generation;
+      try {
+        while (this._queue.length && this._generation === startGen) {
+          if (this._muted) break;
+          const item = this._queue.shift();
+          if (!item || item.gen !== this._generation) continue;
+          if (!item.force && !this._enabled) continue;
+          const blob = await item.blobPromise;
+          if (!blob || item.gen !== this._generation) continue;
+          if (!item.force && !this._enabled) continue;
+          if (this._muted) {
+            this._queue.unshift({
+              gen: item.gen,
+              force: item.force,
+              text: item.text,
+              blobPromise: Promise.resolve(blob),
+            });
+            break;
+          }
+          await this._playBlob(blob, startGen, item.force);
+        }
+      } finally {
+        this._playing = false;
+        this._onPlaybackChange();
+        if (!this._muted && !this._queue.length) this._onStatus("Ready");
+      }
+    }
+
+    _playBlob(blob, gen, force) {
+      return new Promise((resolve) => {
+        if (gen !== this._generation || (!force && !this._enabled)) {
+          resolve();
+          return;
+        }
+        this._stopCurrentAudio();
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        this._currentAudio = audio;
+        this._currentUrl = url;
+        this._onStatus("Speaking…");
+        this._onPlaybackChange();
+
+        const finish = () => {
+          if (this._currentAudio === audio) this._stopCurrentAudio();
+          resolve();
+        };
+        audio.addEventListener("ended", finish, { once: true });
+        audio.addEventListener("error", finish, { once: true });
+        audio.play().catch(finish);
+      });
+    }
+  }
+
+  // =========================================================================
+  // 3. Hands-free Continuous VAD Monitor (1.2s Pre-Roll + Barge-In Margin)
+  // =========================================================================
+  const VAD_CFG = {
+    TICK_MS: 50,
+    CALIBRATE_MS: 300,
+    START_HOLD_MS: 140,
+    SILENCE_MS: 1000,
+    PRE_SEND_MS: 250,
+    SEND_COOLDOWN_MS: 650,
+    PLAYBACK_GRACE_MS: 400,
+    BARGE_IN_HOLD_MS: 240,
+    BARGE_IN_MARGIN_DB: 6,
+    PRE_ROLL_MS: 1200,
+    RECORD_TAIL_MS: 200,
+    MIN_NOISE_DB: -75,
+    MAX_NOISE_DB: -35,
+    MIN_THRESHOLD_DB: -50,
+    MAX_THRESHOLD_DB: -22,
+    NOISE_MARGIN_DB: 14,
+  };
+
+  class ContinuousVad {
+    constructor({ isRecording, usesPreRoll, isPlaying, onSpeechStart, onSpeechEnd, onStatus }) {
+      this._isRecording = isRecording;
+      this._usesPreRoll = usesPreRoll;
+      this._isPlaying = isPlaying;
+      this._onSpeechStart = onSpeechStart;
+      this._onSpeechEnd = onSpeechEnd;
+      this._onStatus = onStatus;
+      this._active = false;
+      this._stream = null;
+      this._ctx = null;
+      this._source = null;
+      this._analyser = null;
+      this._preRollStream = null;
+      this._buf = null;
+      this._timer = null;
+      this._resetTracking(0);
+    }
+
+    get active() {
+      return this._active;
+    }
+
+    get preRollStream() {
+      return this._preRollStream;
+    }
+
+    _resetTracking(now) {
+      this._noiseDb = -60;
+      this._thresholdDb = -46;
+      this._calibratedUntil = now + VAD_CFG.CALIBRATE_MS;
+      this._calibrateMinDb = null;
+      this._voicedSince = 0;
+      this._lastVoicedAt = now;
+      this._lastPlaybackAt = -1e9;
+      this._playbackActive = false;
+      this._recordingStartedAt = 0;
+      this._hadVoice = false;
+      this._cooldownUntil = 0;
+    }
+
+    onSessionChanged() {
+      if (!this._active || this._isRecording()) return;
+      this._cooldownUntil = 0;
+      this._lastPlaybackAt = -1e9;
+      this._playbackActive = false;
+      this._calibrateMinDb = null;
+      this._calibratedUntil = 0;
+      this._voicedSince = 0;
+      this._hadVoice = false;
+    }
+
+    onRecordingStart(fromContinuous) {
+      const now = performance.now();
+      this._recordingStartedAt = now;
+      this._hadVoice = Boolean(fromContinuous);
+      this._lastVoicedAt = now;
+    }
+
+    onManualStop() {
+      if (!this._active) return;
+      this._hadVoice = false;
+      this._voicedSince = 0;
+      this._cooldownUntil = performance.now() + VAD_CFG.SEND_COOLDOWN_MS;
+    }
+
+    async start() {
+      if (this._active) return true;
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        this._onStatus("Mic API unavailable");
+        return false;
+      }
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) {
+        this._onStatus("Web Audio API unavailable");
+        return false;
+      }
+
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        });
+      } catch (err) {
+        this._onStatus(`Continuous mic error: ${err?.message || err}`);
+        return false;
+      }
+
+      const ctx = new AudioCtx();
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      analyser.smoothingTimeConstant = 0;
+      source.connect(analyser);
+
+      let preRollStream = null;
+      if (typeof ctx.createDelay === "function" && typeof ctx.createMediaStreamDestination === "function") {
+        const delay = ctx.createDelay((VAD_CFG.PRE_ROLL_MS + 100) / 1000);
+        delay.delayTime.value = VAD_CFG.PRE_ROLL_MS / 1000;
+        const dest = ctx.createMediaStreamDestination();
+        source.connect(delay);
+        delay.connect(dest);
+        preRollStream = dest.stream;
+      }
+      if (ctx.state === "suspended" && typeof ctx.resume === "function") {
+        try {
+          await ctx.resume();
+        } catch (e) {}
+      }
+
+      this._stream = stream;
+      this._ctx = ctx;
+      this._source = source;
+      this._analyser = analyser;
+      this._preRollStream = preRollStream;
+      this._buf = new Float32Array(analyser.fftSize);
+      this._resetTracking(performance.now());
+      this._active = true;
+      this._timer = window.setInterval(() => this._tick(), VAD_CFG.TICK_MS);
+      this._onStatus("Continuous listening on");
+      return true;
+    }
+
+    stop() {
+      if (!this._active) return;
+      this._active = false;
+      if (this._timer !== null) {
+        window.clearInterval(this._timer);
+        this._timer = null;
+      }
+      try {
+        this._source?.disconnect();
+      } catch (e) {}
+      try {
+        this._stream?.getTracks().forEach((t) => t.stop());
+      } catch (e) {}
+      try {
+        this._ctx?.close();
+      } catch (e) {}
+      this._stream = null;
+      this._ctx = null;
+      this._source = null;
+      this._analyser = null;
+      this._preRollStream = null;
+      this._buf = null;
+      this._onStatus("Continuous listening off");
+    }
+
+    _tick() {
+      if (!this._active || !this._analyser || !this._buf) return;
+      const now = performance.now();
+      this._analyser.getFloatTimeDomainData(this._buf);
+      let sum = 0;
+      for (let i = 0; i < this._buf.length; i++) sum += this._buf[i] * this._buf[i];
+      const db = 20 * Math.log10(Math.max(Math.sqrt(sum / this._buf.length), 1e-8));
+
+      if (this._isRecording()) {
+        const voiceThreshold = this._thresholdDb - 4;
+        const silenceMs = this._usesPreRoll()
+          ? Math.max(VAD_CFG.SILENCE_MS, VAD_CFG.PRE_ROLL_MS + VAD_CFG.RECORD_TAIL_MS)
+          : VAD_CFG.SILENCE_MS;
+        if (db > voiceThreshold) {
+          this._hadVoice = true;
+          this._lastVoicedAt = now;
+        } else if (
+          this._hadVoice &&
+          now - this._lastVoicedAt >= silenceMs &&
+          now - this._recordingStartedAt >= VAD_CFG.PRE_SEND_MS
+        ) {
+          this._hadVoice = false;
+          this._cooldownUntil = now + VAD_CFG.SEND_COOLDOWN_MS;
+          this._voicedSince = 0;
+          this._onSpeechEnd();
+        }
+        return;
+      }
+
+      if (now < this._cooldownUntil) return;
+
+      const playing = this._isPlaying();
+      if (playing !== this._playbackActive) {
+        this._playbackActive = playing;
+        this._voicedSince = 0;
+      }
+      if (playing) {
+        this._lastPlaybackAt = now;
+        this._calibrateMinDb = null;
+      } else if (now - this._lastPlaybackAt < VAD_CFG.PLAYBACK_GRACE_MS) {
+        this._calibrateMinDb =
+          this._calibrateMinDb === null ? db : Math.min(this._calibrateMinDb, db);
+        this._voicedSince = 0;
+        return;
+      }
+
+      if (!playing && now < this._calibratedUntil) {
+        this._calibrateMinDb =
+          this._calibrateMinDb === null ? db : Math.min(this._calibrateMinDb, db);
+        this._voicedSince = 0;
+        return;
+      }
+      if (!playing && this._calibrateMinDb !== null) {
+        this._noiseDb = clamp(this._calibrateMinDb, VAD_CFG.MIN_NOISE_DB, VAD_CFG.MAX_NOISE_DB);
+        this._thresholdDb = clamp(
+          this._noiseDb + VAD_CFG.NOISE_MARGIN_DB,
+          VAD_CFG.MIN_THRESHOLD_DB,
+          VAD_CFG.MAX_THRESHOLD_DB
+        );
+        this._calibrateMinDb = null;
+      }
+
+      const thresh = playing ? this._thresholdDb + VAD_CFG.BARGE_IN_MARGIN_DB : this._thresholdDb;
+      const hold = playing ? VAD_CFG.BARGE_IN_HOLD_MS : VAD_CFG.START_HOLD_MS;
+      const voiced = db > thresh;
+
+      if (!playing && (!voiced || !this._voicedSince)) {
+        const alpha = db < this._noiseDb ? 0.25 : 0.01;
+        this._noiseDb = clamp(
+          this._noiseDb + (db - this._noiseDb) * alpha,
+          VAD_CFG.MIN_NOISE_DB,
+          VAD_CFG.MAX_NOISE_DB
+        );
+        this._thresholdDb = clamp(
+          this._noiseDb + VAD_CFG.NOISE_MARGIN_DB,
+          VAD_CFG.MIN_THRESHOLD_DB,
+          VAD_CFG.MAX_THRESHOLD_DB
+        );
+      }
+
+      if (voiced) {
+        if (!this._voicedSince) this._voicedSince = now;
+        this._lastVoicedAt = now;
+        if (now - this._voicedSince >= hold) {
+          this._voicedSince = 0;
+          this._onSpeechStart();
+        }
+      } else if (this._voicedSince && now - this._lastVoicedAt > 200) {
+        this._voicedSince = 0;
+      }
+    }
+  }
+
+  // =========================================================================
+  // 4. Shared Runtime State + Pi Web Adapter (EventSource & Fetch hooks)
+  // =========================================================================
+  const state = {
+    activeSessionId: null,
+    activeSessionCwd: null,
+    activeEventSource: null,
+    isStreaming: false,
+    recording: false,
+    recordingUsesPreRoll: false,
+    speakEnabled: true,
+    voiceChoice: "auto",
+    languageChoice: "auto",
+    engineLanguages: ["en", "de"],
+    fallbackLang: "en",
+    sttLoaded: false,
+    lastAssistantText: "",
+    currentAssistantBuffer: "",
+    splitter: new SentenceSplitter(),
+    settings: null,
+    statusPayload: null,
+    mediaRecorder: null,
+    mediaChunks: [],
+    mediaStream: null,
+    recordingCancelled: false,
+    dockerPollTimer: null,
+  };
+
+  let setStatus = () => {};
+  let updateDockButtons = () => {};
+
+  const ttsQueue = new TtsQueue(
+    (msg) => setStatus(msg),
+    () => updateDockButtons()
+  );
+
+  const vad = new ContinuousVad({
+    isRecording: () => state.recording,
+    usesPreRoll: () => state.recordingUsesPreRoll,
+    isPlaying: () => ttsQueue.isPlaying,
+    onSpeechStart: () => void startRecording({ fromContinuous: true }),
+    onSpeechEnd: () => stopRecording({ cancel: false }),
+    onStatus: (msg) => setStatus(msg),
+  });
+
+  function handleAgentEvent(sessionId, payload, sourceEs) {
+    if (!payload || typeof payload !== "object") return;
+    // Ignore late events arriving from a superseded EventSource instance.
+    if (sourceEs && state.activeEventSource && sourceEs !== state.activeEventSource) return;
+
+    if (sessionId && sessionId !== state.activeSessionId) {
+      state.activeSessionId = sessionId;
+      ttsQueue.clear();
+      vad.onSessionChanged();
+    }
+
+    switch (payload.type) {
+      case "connected":
+        state.isStreaming = Boolean(payload.isStreaming);
+        updateDockButtons();
+        return;
+      case "session_replaced":
+        if (payload.newSessionId) {
+          state.activeSessionId = payload.newSessionId;
+          ttsQueue.clear();
+          vad.onSessionChanged();
+        }
+        return;
+      case "message_start":
+        if (payload.message?.role === "assistant") {
+          state.isStreaming = true;
+          state.currentAssistantBuffer = "";
+          state.splitter.reset();
+          updateDockButtons();
+        }
+        return;
+      case "message_update": {
+        const ev = payload.assistantMessageEvent;
+        if (ev?.type === "text_delta" && typeof ev.delta === "string" && ev.delta) {
+          state.isStreaming = true;
+          state.currentAssistantBuffer += ev.delta;
+          for (const s of state.splitter.feed(ev.delta)) {
+            ttsQueue.enqueue(s, state.fallbackLang);
+          }
+        }
+        return;
+      }
+      case "message_end": {
+        const msg = payload.message;
+        if (msg?.role === "assistant") {
+          for (const tail of state.splitter.flush()) ttsQueue.enqueue(tail, state.fallbackLang);
+          if (state.currentAssistantBuffer.trim()) {
+            state.lastAssistantText = state.currentAssistantBuffer.trim();
+          } else if (Array.isArray(msg.content)) {
+            const joined = msg.content
+              .filter((b) => b?.type === "text" && typeof b.text === "string")
+              .map((b) => b.text)
+              .join(" ")
+              .trim();
+            if (joined) state.lastAssistantText = joined;
+          }
+        }
+        return;
+      }
+      case "agent_settled":
+      case "prompt_done":
+      case "agent_end":
+        state.isStreaming = false;
+        for (const tail of state.splitter.flush()) ttsQueue.enqueue(tail, state.fallbackLang);
+        if (payload.aborted) ttsQueue.clear();
+        updateDockButtons();
+        return;
+      default:
+        return;
+    }
+  }
+
+  // Intercept Pi Web's EventSource streams for /api/agent/<id>/events.
+  if (typeof window.EventSource === "function") {
+    const NativeEventSource = window.EventSource;
+    const AGENT_EVENTS_RE = /\/api\/agent\/([^/?#]+)\/events/;
+
+    function PatchedEventSource(url, init) {
+      const es = new NativeEventSource(url, init);
+      try {
+        const match = String(url || "").match(AGENT_EVENTS_RE);
+        if (match) {
+          const sessionId = decodeURIComponent(match[1]);
+          state.activeEventSource = es;
+          if (sessionId !== state.activeSessionId) {
+            state.activeSessionId = sessionId;
+            ttsQueue.clear();
+            vad.onSessionChanged();
+          }
+          es.addEventListener("message", (evt) => {
+            try {
+              handleAgentEvent(sessionId, JSON.parse(evt.data), es);
+            } catch (e) {}
+          });
+        }
+      } catch (e) {}
+      return es;
+    }
+    PatchedEventSource.prototype = NativeEventSource.prototype;
+    PatchedEventSource.CONNECTING = NativeEventSource.CONNECTING;
+    PatchedEventSource.OPEN = NativeEventSource.OPEN;
+    PatchedEventSource.CLOSED = NativeEventSource.CLOSED;
+    window.EventSource = PatchedEventSource;
+  }
+
+  // Intercept Pi Web's fetch calls to /api/agent/* for instant abort-silence.
+  if (typeof window.fetch === "function") {
+    const nativeFetch = window.fetch.bind(window);
+    const AGENT_CMD_RE = /\/api\/agent\/(?:new|[^/?#]+)(?:$|\?)/;
+
+    window.fetch = async function patchedFetch(input, init) {
+      try {
+        const urlStr = typeof input === "string" ? input : input?.url || "";
+        const method = ((init?.method) || (typeof input !== "string" && input?.method) || "GET").toUpperCase();
+        if (
+          method === "POST" &&
+          AGENT_CMD_RE.test(urlStr) &&
+          typeof init?.body === "string" &&
+          !urlStr.includes("/wk/api/")
+        ) {
+          const parsed = JSON.parse(init.body);
+          if (parsed && typeof parsed === "object") {
+            if (typeof parsed.cwd === "string" && parsed.cwd) state.activeSessionCwd = parsed.cwd;
+            if (parsed.type === "abort") {
+              ttsQueue.clear();
+              state.isStreaming = false;
+              updateDockButtons();
+            } else if (parsed.type === "prompt" || parsed.type === "steer") {
+              ttsQueue.clear();
+            }
+          }
+        }
+      } catch (e) {}
+      return nativeFetch(input, init);
+    };
+  }
+
+  // =========================================================================
+  // 5. Delivering Transcribed Speech & Voice Commands into Pi Web
+  // =========================================================================
+  function findComposerTextarea() {
+    const exact = document.querySelector("textarea.chat-input-textarea");
+    if (exact && !exact.disabled && !exact.closest("#wk-host-drawer")) {
+      const rect = exact.getBoundingClientRect();
+      if (rect.width > 40 && rect.height > 12) return exact;
+    }
+    const candidates = [...document.querySelectorAll("textarea")].filter((el) => {
+      if (el.closest("#wk-host-drawer") || el.disabled) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 80 && rect.height > 16;
+    });
+    candidates.sort((a, b) => b.getBoundingClientRect().top - a.getBoundingClientRect().top);
+    return candidates[0] || null;
+  }
+
+  function setReactTextareaValue(textarea, value) {
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+    if (setter) setter.call(textarea, value);
+    else textarea.value = value;
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    textarea.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  async function resolveActiveCwd() {
+    if (state.activeSessionCwd) return state.activeSessionCwd;
+    try {
+      const { ok, data } = await apiJson("/api/sessions");
+      if (ok && Array.isArray(data.sessions)) {
+        const active = data.sessions.find((s) => s?.id === state.activeSessionId) || data.sessions[0];
+        if (active?.cwd) {
+          state.activeSessionCwd = active.cwd;
+          return active.cwd;
+        }
+      }
+    } catch (e) {}
+    try {
+      const { ok, data } = await apiJson("/api/default-cwd", { method: "POST" });
+      if (ok && data?.cwd) {
+        state.activeSessionCwd = data.cwd;
+        return data.cwd;
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  async function startNewSessionInPiWeb(firstPrompt) {
+    ttsQueue.clear();
+    vad.onSessionChanged();
+    const cwd = await resolveActiveCwd();
+    const trimmed = String(firstPrompt || "").trim();
+
+    if (cwd && trimmed) {
+      try {
+        const { ok, data } = await apiJson("/api/agent/new", {
+          method: "POST",
+          body: { cwd, type: "prompt", message: trimmed },
+        });
+        if (ok && data?.sessionId) {
+          state.activeSessionId = data.sessionId;
+          window.location.assign(`/?session=${encodeURIComponent(data.sessionId)}`);
+          return true;
+        }
+      } catch (e) {}
+    }
+
+    if (cwd && !trimmed) {
+      window.location.assign(`/?cwd=${encodeURIComponent(cwd)}`);
+      return true;
+    }
+
+    for (const el of document.querySelectorAll("button, a")) {
+      if (el.closest("#wk-voice-dock") || el.closest("#wk-host-drawer")) continue;
+      const txt = (el.textContent || el.getAttribute("aria-label") || el.getAttribute("title") || "").trim();
+      if (/new\s*(chat|session)|新建|новая/i.test(txt)) {
+        el.click();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function abortActiveReply() {
+    ttsQueue.clear();
+    if (state.activeSessionId) {
+      try {
+        await apiJson(`/api/agent/${encodeURIComponent(state.activeSessionId)}`, {
+          method: "POST",
+          body: { type: "abort" },
+        });
+      } catch (e) {}
+    }
+    state.isStreaming = false;
+    updateDockButtons();
+    setStatus("Stopped");
+  }
+
+  async function submitPromptToPiWeb(promptText, { steerIfStreaming = true } = {}) {
+    const text = String(promptText || "").trim();
+    if (!text) return false;
+
+    if (steerIfStreaming && state.isStreaming && state.activeSessionId) {
+      try {
+        const { ok, data } = await apiJson(
+          `/api/agent/${encodeURIComponent(state.activeSessionId)}`,
+          { method: "POST", body: { type: "steer", message: text } }
+        );
+        if (ok && data?.data?.disposition !== "handled") {
+          setStatus("Steered Pi");
+          return true;
+        }
+      } catch (e) {}
+    }
+
+    const textarea = findComposerTextarea();
+    if (textarea) {
+      textarea.focus();
+      setReactTextareaValue(textarea, text);
+      await new Promise((r) => setTimeout(r, 40));
+      const row = textarea.closest(".chat-composer-row") || textarea.parentElement?.parentElement;
+      const sendBtn =
+        row?.querySelector("button[aria-label]:not([disabled]):last-of-type") ||
+        textarea.closest("form")?.querySelector('button[type="submit"]:not([disabled])');
+      const sendLabel = sendBtn?.getAttribute("aria-label") || sendBtn?.getAttribute("title") || "";
+      if (sendBtn && /send|отправ|senden|发送|送信/i.test(sendLabel)) {
+        sendBtn.click();
+        return true;
+      }
+      textarea.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          code: "Enter",
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+      return true;
+    }
+
+    if (state.activeSessionId) {
+      const { ok } = await apiJson(
+        `/api/agent/${encodeURIComponent(state.activeSessionId)}`,
+        { method: "POST", body: { type: "prompt", message: text } }
+      );
+      return ok;
+    }
+    return false;
+  }
+
+  // =========================================================================
+  // 6. Microphone Recording & Local Transcription
+  // =========================================================================
+  function preferredRecorderMime() {
+    if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") {
+      return "";
+    }
+    for (const mime of ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"]) {
+      if (MediaRecorder.isTypeSupported(mime)) return mime;
+    }
+    return "";
+  }
+
+  async function startRecording({ fromContinuous = false } = {}) {
+    if (state.recording) return true;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setStatus("Mic API unavailable (open http://127.0.0.1)");
+      return false;
+    }
+    ttsQueue.mute();
+    state.recordingCancelled = false;
+
+    let stream = null;
+    let usedPreRoll = false;
+    if (fromContinuous && vad.preRollStream) {
+      try {
+        stream = vad.preRollStream.clone();
+        usedPreRoll = true;
+      } catch (e) {
+        stream = null;
+      }
+    }
+    if (!stream) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        });
+      } catch (err) {
+        ttsQueue.unmute();
+        setStatus(`Mic error: ${err?.message || err}`);
+        return false;
+      }
+    }
+
+    const mimeType = preferredRecorderMime();
+    let recorder;
+    try {
+      recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+    } catch (err) {
+      stream.getTracks().forEach((t) => t.stop());
+      ttsQueue.unmute();
+      setStatus(`Recorder error: ${err}`);
+      return false;
+    }
+
+    state.mediaStream = stream;
+    state.mediaRecorder = recorder;
+    state.mediaChunks = [];
+    state.recording = true;
+    state.recordingUsesPreRoll = usedPreRoll;
+    vad.onRecordingStart(fromContinuous);
+    updateDockButtons();
+    setStatus("Listening…");
+
+    recorder.ondataavailable = (evt) => {
+      if (evt.data && evt.data.size > 0) state.mediaChunks.push(evt.data);
+    };
+
+    recorder.onstop = async () => {
+      const wasCancelled = state.recordingCancelled;
+      const chunks = state.mediaChunks.slice();
+      state.mediaChunks = [];
+      state.recording = false;
+      state.recordingUsesPreRoll = false;
+      state.mediaRecorder = null;
+      if (state.mediaStream) {
+        try {
+          state.mediaStream.getTracks().forEach((t) => t.stop());
+        } catch (e) {}
+        state.mediaStream = null;
+      }
+      updateDockButtons();
+
+      if (wasCancelled) {
+        setStatus("Recording cancelled");
+        ttsQueue.unmute();
+        return;
+      }
+      if (!chunks.length) {
+        setStatus("Nothing recorded");
+        ttsQueue.unmute();
+        return;
+      }
+      await transcribeAndSend(new Blob(chunks, { type: mimeType || "audio/webm" }));
+    };
+
+    recorder.start(200);
+    return true;
+  }
+
+  function stopRecording({ cancel = false } = {}) {
+    if (!state.recording || !state.mediaRecorder) return false;
+    state.recordingCancelled = cancel;
+    vad.onManualStop();
+    try {
+      if (state.mediaRecorder.state !== "inactive") state.mediaRecorder.stop();
+    } catch (e) {}
+    return true;
+  }
+
+  async function transcribeAndSend(blob) {
+    setStatus("Transcribing locally…");
+    const startedAt = performance.now();
+    let checkingStatus = false;
+    const progressTimer = window.setInterval(async () => {
+      const elapsed = Math.round((performance.now() - startedAt) / 1000);
+      if (!state.sttLoaded && !checkingStatus) {
+        checkingStatus = true;
+        try {
+          const { ok, data: st } = await apiJson("/wk/api/status", { cache: "no-store" });
+          if (ok && st.stt) {
+            state.sttLoaded = Boolean(st.stt.loaded);
+            if (st.stt.loading) {
+              setStatus(`Loading ${st.stt.model || "STT"} model… (${elapsed}s)`);
+              return;
+            }
+          }
+        } catch (e) {
+        } finally {
+          checkingStatus = false;
+        }
+      }
+      setStatus(`Transcribing locally… (${elapsed}s)`);
+    }, 1500);
+
+    const form = new FormData();
+    const ext = blob.type.includes("ogg") ? "ogg" : blob.type.includes("mp4") ? "m4a" : "webm";
+    form.append("audio", blob, `recording.${ext}`);
+    form.append("language", state.languageChoice);
+    form.append("voice", state.voiceChoice);
+    form.append("speak", state.speakEnabled ? "true" : "false");
+
+    let data;
+    try {
+      const res = await fetch("/wk/api/stt/transcribe", { method: "POST", body: form });
+      data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setStatus(data.error || "Transcription failed");
+        ttsQueue.unmute();
+        return;
+      }
+      state.sttLoaded = true;
+    } catch (err) {
+      setStatus(`STT error: ${err}`);
+      ttsQueue.unmute();
+      return;
+    } finally {
+      window.clearInterval(progressTimer);
+    }
+
+    if (!data.text) {
+      setStatus("Didn't hear anything");
+      ttsQueue.unmute();
+      return;
+    }
+
+    ttsQueue.clear();
+    if (data.tts_lang) state.fallbackLang = data.tts_lang;
+
+    if (data.new_session) {
+      setStatus("Starting new session…");
+      await startNewSessionInPiWeb(data.prompt_text || data.new_session_remainder);
+      setStatus("New session started");
+      return;
+    }
+
+    const ok = await submitPromptToPiWeb(data.prompt_text || data.text, { steerIfStreaming: true });
+    if (data.notes?.length) setStatus(data.notes[0]);
+    else setStatus(ok ? "Sent to Pi" : "Could not locate composer");
+  }
+
+  async function toggleContinuous() {
+    if (vad.active) vad.stop();
+    else await vad.start();
+    updateDockButtons();
+  }
+
+  function replayLastAssistantReply() {
+    let text = state.lastAssistantText;
+    if (!text) {
+      const nodes = document.querySelectorAll('[data-role="assistant"], .prose, article');
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const candidate = (nodes[i].textContent || "").trim();
+        if (candidate && !nodes[i].closest("#wk-host-drawer")) {
+          text = candidate;
+          break;
+        }
+      }
+    }
+    if (!text) {
+      setStatus("No assistant reply to replay yet");
+      return;
+    }
+    const sp = new SentenceSplitter();
+    ttsQueue.replay([...sp.feed(text), ...sp.flush()], state.fallbackLang);
+  }
+
+  // =========================================================================
+  // 7. Draggable/Collapsible Voice Dock & Slide-Over Host Drawer UI
+  // =========================================================================
+  let dockEls = {};
+  let drawerEls = {};
+
+  updateDockButtons = function _updateDockButtons() {
+    if (!dockEls.talkBtn) return;
+    if (state.recording) {
+      dockEls.talkBtn.textContent = "Stop & send";
+      dockEls.talkBtn.className = "wk-recording";
+      dockEls.cancelBtn.style.display = "inline-flex";
+      dockEls.dot.className = "wk-dot wk-rec";
+    } else {
+      dockEls.talkBtn.textContent = "Talk";
+      dockEls.talkBtn.className = "wk-primary";
+      dockEls.cancelBtn.style.display = "none";
+      const bridgeStatus = state.statusPayload?.bridge?.status;
+      dockEls.dot.className = "wk-dot" + (bridgeStatus && bridgeStatus !== "ready" ? " wk-warn" : "");
+    }
+    if (dockEls.stopReplyBtn) {
+      const showStop = state.isStreaming || ttsQueue.hasActiveOrQueued;
+      dockEls.stopReplyBtn.style.display = showStop ? "inline-flex" : "none";
+    }
+    dockEls.contBtn.className = "wk-dock-item" + (vad.active ? " wk-active" : "");
+    dockEls.contBtn.textContent = vad.active ? "Continuous ●" : "Continuous";
+    dockEls.speakBtn.textContent = state.speakEnabled ? "Speak: On" : "Speak: Off";
+    dockEls.speakBtn.className = "wk-dock-item" + (state.speakEnabled ? "" : " wk-muted");
+  };
+
+  function renderSettingsInDrawer(settingsPayload) {
+    if (!settingsPayload || !drawerEls.langSel) return;
+    state.settings = settingsPayload;
+    const vals = settingsPayload.values || {};
+    const opts = settingsPayload.options || {};
+
+    state.languageChoice = vals.language || "auto";
+    state.voiceChoice = vals.voice || "auto";
+    state.speakEnabled = vals.speak !== false;
+    state.engineLanguages = Array.isArray(settingsPayload.engine_languages)
+      ? settingsPayload.engine_languages
+      : ["en", "de", "ru"];
+    ttsQueue.setConfig({ enabled: state.speakEnabled, voiceChoice: state.voiceChoice });
+    updateDockButtons();
+
+    populateSelect(drawerEls.langSel, opts.language, vals.language);
+    populateSelect(drawerEls.voiceSel, opts.voice, vals.voice);
+    populateSelect(drawerEls.whisperSel, opts.whisper_model, vals.whisper_model);
+    populateSelect(drawerEls.ttsEngineSel, opts.tts_engine, vals.tts_engine);
+    drawerEls.speakCb.checked = state.speakEnabled;
+
+    for (const [key, sel, lbl] of [
+      ["en_voice", drawerEls.enVoiceSel, drawerEls.enVoiceLbl],
+      ["de_voice", drawerEls.deVoiceSel, drawerEls.deVoiceLbl],
+      ["ru_voice", drawerEls.ruVoiceSel, drawerEls.ruVoiceLbl],
+    ]) {
+      const spec = opts[key];
+      if (!spec) continue;
+      if (lbl) lbl.textContent = spec.label || key;
+      populateSelect(sel, spec.choices, vals[key]);
+      sel.disabled = !spec.interactive;
+    }
+
+    for (const [lang, btn] of [
+      ["en", drawerEls.testEnBtn],
+      ["de", drawerEls.testDeBtn],
+      ["ru", drawerEls.testRuBtn],
+    ]) {
+      if (btn) btn.disabled = !state.engineLanguages.includes(lang);
+    }
+
+    if (drawerEls.ttsWarnCard) {
+      const missing = settingsPayload.missing_engine_modules || [];
+      if (missing.length) {
+        const extra = settingsPayload.engine_extra;
+        const hint = extra
+          ? `Run <code>uv sync --extra ${escapeHtml(extra)}</code> or restart with <code>.\\start.ps1 --tts-engine ${escapeHtml(vals.tts_engine || "")}</code>.`
+          : "Install the required package and restart.";
+        drawerEls.ttsWarnCard.innerHTML =
+          `<strong>TTS extra missing:</strong> <code>${escapeHtml(missing.join(", "))}</code>. ${hint}`;
+        drawerEls.ttsWarnCard.style.display = "block";
+      } else {
+        drawerEls.ttsWarnCard.style.display = "none";
+      }
+    }
+
+    if (drawerEls.voicesDirNote && settingsPayload.voices_dir) {
+      drawerEls.voicesDirNote.innerHTML =
+        `Extra Piper voices: <code>uv run wilhelm-kuenstlich-download-voices --voices-dir "${escapeHtml(settingsPayload.voices_dir)}"</code>` +
+        ` — restart after adding voices or NeuTTS <code>.wav</code> references.`;
+    }
+  }
+
+  async function saveVoiceSettings(patch) {
+    try {
+      const { ok, data } = await apiJson("/wk/api/settings", { method: "POST", body: patch });
+      if (!ok) return;
+      if (data.settings) renderSettingsInDrawer(data.settings);
+      if (patch.whisper_model) state.sttLoaded = false;
+      if (data.notes?.length) {
+        if (drawerEls.voiceToast) drawerEls.voiceToast.textContent = data.notes.join(" ");
+        setStatus(data.notes[0]);
+      }
+    } catch (e) {}
+  }
+
+  async function testVoiceSample(lang, btn) {
+    await withBusy(btn, async () => {
+      if (drawerEls.voiceToast) drawerEls.voiceToast.textContent = `Synthesizing ${lang.toUpperCase()} preview…`;
+      try {
+        const res = await fetch("/wk/api/tts/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ language: lang }),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          if (drawerEls.voiceToast) drawerEls.voiceToast.textContent = err.error || "Voice test failed.";
+          return;
+        }
+        ttsQueue.playBlobNow(await res.blob());
+        if (drawerEls.voiceToast) drawerEls.voiceToast.textContent = `Playing ${lang.toUpperCase()} voice sample.`;
+      } catch (err) {
+        if (drawerEls.voiceToast) drawerEls.voiceToast.textContent = `Voice test failed: ${err}`;
+      }
+    });
+  }
+
+  function renderBrowserCard(info) {
+    if (!drawerEls.browserCard || !info) return;
+    const chromeState = info.chrome_open ? "Open" : "Closed (launches on first tool call)";
+    const srvState = info.server_running ? "Running" : "Stopped / external";
+    drawerEls.browserCard.innerHTML =
+      `<strong>Mode:</strong> <code>${escapeHtml(info.mode || "dedicated")}</code> · ` +
+      `<strong>MCP:</strong> <code>${escapeHtml(info.url || "port " + (info.port || ""))}</code> (${escapeHtml(srvState)})<br>` +
+      `<strong>Chrome:</strong> ${escapeHtml(chromeState)}<br>` +
+      `<strong>Profile:</strong> <code>${escapeHtml(info.user_data_dir || "")}</code>`;
+  }
+
+  async function refreshHostStatus() {
+    try {
+      const { ok, data } = await apiJson("/wk/api/status", { cache: "no-store" });
+      if (!ok) return;
+      state.statusPayload = data;
+      if (data.stt) state.sttLoaded = Boolean(data.stt.loaded);
+      if (data.settings) renderSettingsInDrawer(data.settings);
+      if (drawerEls.subTitle && data.instance) {
+        drawerEls.subTitle.textContent = `${data.instance.label} · Sandbox: ${data.bridge?.sandbox || "external"}`;
+      }
+      if (drawerEls.sandboxCard && data.bridge) {
+        const b = data.bridge;
+        drawerEls.sandboxCard.innerHTML =
+          `<strong>Status:</strong> <code>${escapeHtml(b.status)}</code><br>` +
+          `<strong>Sandbox:</strong> <code>${escapeHtml(b.sandbox || "external")}</code><br>` +
+          `<strong>Upstream:</strong> <code>${escapeHtml(b.upstream_url || "—")}</code><br>` +
+          `${escapeHtml(b.message || "")}`;
+      }
+      if (drawerEls.sandboxLogs && data.bridge) {
+        const tail = Array.isArray(data.bridge.log_tail) ? data.bridge.log_tail : [];
+        drawerEls.sandboxLogs.textContent = tail.length ? tail.join("\n") : "(no logs yet)";
+      }
+      if (drawerEls.browserCard && data.browser) renderBrowserCard(data.browser);
+      if (drawerEls.promptBox && data.system_prompt && document.activeElement !== drawerEls.promptBox) {
+        drawerEls.promptBox.value = data.system_prompt.text || "";
+        if (drawerEls.promptHint) {
+          drawerEls.promptHint.textContent = data.system_prompt.path
+            ? `Editable file: ${data.system_prompt.path} (synced to ~/.pi/agent/APPEND_SYSTEM.md)`
+            : "Appended to Pi's built-in system prompt (~/.pi/agent/APPEND_SYSTEM.md)";
+        }
+      }
+      updateDockButtons();
+    } catch (e) {}
+  }
+
+  async function refreshSandboxesList() {
+    if (!drawerEls.sandboxSel) return;
+    try {
+      const { ok, data } = await apiJson("/wk/api/host/sandboxes", { cache: "no-store" });
+      if (!ok) return;
+      const items = Array.isArray(data.sandboxes) ? data.sandboxes : [];
+      drawerEls.sandboxSel.innerHTML = "";
+      for (const item of items) {
+        const opt = document.createElement("option");
+        opt.value = item.name;
+        opt.textContent = `${item.name} (${item.status})${item.workspace ? " — " + item.workspace : ""}`;
+        if (item.active) opt.selected = true;
+        drawerEls.sandboxSel.appendChild(opt);
+      }
+    } catch (e) {}
+  }
+
+  function stopDockerLoginPoll() {
+    if (state.dockerPollTimer !== null) {
+      window.clearInterval(state.dockerPollTimer);
+      state.dockerPollTimer = null;
+    }
+  }
+
+  function startDockerLoginPoll() {
+    stopDockerLoginPoll();
+    state.dockerPollTimer = window.setInterval(async () => {
+      try {
+        const { ok, data } = await apiJson("/wk/api/host/auth/docker", { cache: "no-store" });
+        if (!ok) return;
+        if (drawerEls.dockerCard) drawerEls.dockerCard.innerHTML = data.html || escapeHtml(data.message || "");
+        if (drawerEls.authToast) drawerEls.authToast.textContent = data.message || "";
+        if (data.status !== "pending_login") {
+          stopDockerLoginPoll();
+          if (data.status === "authenticated") void refreshHostStatus();
+        }
+      } catch (e) {}
+    }, 2000);
+  }
+
+  function setupDockDrag(dock, handle) {
+    const clampDockPosition = (left, top) => {
+      const maxLeft = Math.max(4, window.innerWidth - Math.max(dock.offsetWidth, 120) - 4);
+      const maxTop = Math.max(4, window.innerHeight - Math.max(dock.offsetHeight, 36) - 4);
+      return { left: clamp(left, 4, maxLeft), top: clamp(top, 4, maxTop) };
+    };
+
+    try {
+      const savedPos = JSON.parse(window.localStorage.getItem(DOCK_POS_STORAGE_KEY) || "null");
+      if (savedPos && typeof savedPos.left === "number" && typeof savedPos.top === "number") {
+        const pos = clampDockPosition(savedPos.left, savedPos.top);
+        dock.classList.add("wk-custom-pos");
+        dock.style.left = `${pos.left}px`;
+        dock.style.top = `${pos.top}px`;
+      }
+    } catch (e) {}
+
+    let dragging = false;
+    let offsetX = 0;
+    let offsetY = 0;
+
+    handle.addEventListener("pointerdown", (evt) => {
+      dragging = true;
+      const rect = dock.getBoundingClientRect();
+      offsetX = evt.clientX - rect.left;
+      offsetY = evt.clientY - rect.top;
+      dock.classList.add("wk-custom-pos");
+      dock.style.left = `${rect.left}px`;
+      dock.style.top = `${rect.top}px`;
+      try {
+        handle.setPointerCapture?.(evt.pointerId);
+      } catch (e) {}
+      evt.preventDefault();
+    });
+
+    window.addEventListener("pointermove", (evt) => {
+      if (!dragging) return;
+      const pos = clampDockPosition(evt.clientX - offsetX, evt.clientY - offsetY);
+      dock.style.left = `${pos.left}px`;
+      dock.style.top = `${pos.top}px`;
+    });
+
+    window.addEventListener("pointerup", () => {
+      if (!dragging) return;
+      dragging = false;
+      try {
+        const rect = dock.getBoundingClientRect();
+        window.localStorage.setItem(
+          DOCK_POS_STORAGE_KEY,
+          JSON.stringify({ left: Math.round(rect.left), top: Math.round(rect.top) })
+        );
+      } catch (e) {}
+    });
+
+    window.addEventListener("resize", () => {
+      if (!dock.classList.contains("wk-custom-pos")) return;
+      const rect = dock.getBoundingClientRect();
+      const pos = clampDockPosition(rect.left, rect.top);
+      dock.style.left = `${pos.left}px`;
+      dock.style.top = `${pos.top}px`;
+    });
+  }
+
+  function buildUi() {
+    const dock = document.createElement("div");
+    dock.id = "wk-voice-dock";
+    dock.setAttribute("role", "region");
+    dock.setAttribute("aria-label", "Wilhelm Voice Controls");
+    dock.innerHTML = `
+      <span class="wk-drag-handle" id="wk-dock-drag" title="Drag Voice Dock">⋮⋮</span>
+      <span class="wk-dot" id="wk-dock-dot" title="Wilhelm host status"></span>
+      <button type="button" id="wk-dock-talk" class="wk-primary" title="Record voice (Ctrl+Space)">Talk</button>
+      <button type="button" id="wk-dock-cancel" style="display:none" title="Cancel recording (Esc)">Cancel</button>
+      <button type="button" id="wk-dock-stop-reply" class="wk-danger" style="display:none" title="Abort reply & stop speech (Alt+S)">Stop reply</button>
+      <button type="button" id="wk-dock-cont" class="wk-dock-item" title="Hands-free Continuous VAD (Alt+C)">Continuous</button>
+      <button type="button" id="wk-dock-speak" class="wk-dock-item" title="Toggle spoken replies (Alt+M)">Speak: On</button>
+      <button type="button" id="wk-dock-replay" class="wk-dock-item" title="Replay last assistant reply (Alt+R)">Replay</button>
+      <span class="wk-status-text wk-dock-item" id="wk-dock-status">Ready</span>
+      <button type="button" id="wk-dock-host" class="wk-dock-item" title="Voice, Docker Sandbox, Host Browser & Auth (Alt+H)">⚙ Host</button>
+      <button type="button" id="wk-dock-collapse" class="wk-icon-btn" title="Collapse / expand Voice Dock">−</button>
+    `;
+    document.body.appendChild(dock);
+
+    dockEls = {
+      dock,
+      dragHandle: dock.querySelector("#wk-dock-drag"),
+      dot: dock.querySelector("#wk-dock-dot"),
+      talkBtn: dock.querySelector("#wk-dock-talk"),
+      cancelBtn: dock.querySelector("#wk-dock-cancel"),
+      stopReplyBtn: dock.querySelector("#wk-dock-stop-reply"),
+      contBtn: dock.querySelector("#wk-dock-cont"),
+      speakBtn: dock.querySelector("#wk-dock-speak"),
+      replayBtn: dock.querySelector("#wk-dock-replay"),
+      status: dock.querySelector("#wk-dock-status"),
+      hostBtn: dock.querySelector("#wk-dock-host"),
+      collapseBtn: dock.querySelector("#wk-dock-collapse"),
+    };
+
+    setupDockDrag(dock, dockEls.dragHandle);
+    try {
+      if (window.localStorage.getItem(DOCK_COLLAPSED_KEY) === "1") {
+        dock.classList.add("wk-collapsed");
+        dockEls.collapseBtn.textContent = "+";
+      }
+    } catch (e) {}
+
+    dockEls.collapseBtn.addEventListener("click", () => {
+      const collapsed = dock.classList.toggle("wk-collapsed");
+      dockEls.collapseBtn.textContent = collapsed ? "+" : "−";
+      try {
+        window.localStorage.setItem(DOCK_COLLAPSED_KEY, collapsed ? "1" : "0");
+      } catch (e) {}
+    });
+
+    setStatus = (text) => {
+      if (dockEls.status) {
+        dockEls.status.textContent = text;
+        dockEls.status.title = text;
+      }
+    };
+
+    const backdrop = document.createElement("div");
+    backdrop.id = "wk-drawer-backdrop";
+    document.body.appendChild(backdrop);
+
+    const drawer = document.createElement("aside");
+    drawer.id = "wk-host-drawer";
+    drawer.setAttribute("aria-label", "Wilhelm Host & Voice Settings");
+    drawer.innerHTML = `
+      <div class="wk-drawer-head">
+        <div>
+          <div class="wk-drawer-title">Wilhelm Künstlich — Host &amp; Voice</div>
+          <div class="wk-drawer-sub" id="wk-drawer-sub">Local Speech · Docker Sandbox · Host Chrome MCP</div>
+        </div>
+        <button type="button" class="wk-btn" id="wk-drawer-close">Close</button>
+      </div>
+      <div class="wk-drawer-tabs" role="tablist">
+        <button type="button" data-tab="voice" class="active">Voice &amp; Speech</button>
+        <button type="button" data-tab="sandbox">Docker Sandbox</button>
+        <button type="button" data-tab="browser">Host Browser</button>
+        <button type="button" data-tab="auth">Auth</button>
+        <button type="button" data-tab="prompt">System Prompt</button>
+      </div>
+      <div class="wk-drawer-body">
+        <div class="wk-tab-pane active" data-pane="voice">
+          <div class="wk-card wk-warn-card" id="wk-tts-warn-card" style="display:none"></div>
+          <label class="wk-check"><input type="checkbox" id="wk-set-speak" checked /> Speak replies aloud</label>
+          <div class="wk-field">
+            <label for="wk-set-lang">Recognition language</label>
+            <select id="wk-set-lang"></select>
+          </div>
+          <div class="wk-field">
+            <label for="wk-set-voice">Reply spoken language</label>
+            <select id="wk-set-voice"></select>
+          </div>
+          <div class="wk-field">
+            <label for="wk-set-whisper">Speech-to-text model (local)</label>
+            <select id="wk-set-whisper"></select>
+          </div>
+          <div class="wk-field">
+            <label for="wk-set-tts-engine">Speech synthesis engine (local)</label>
+            <select id="wk-set-tts-engine"></select>
+          </div>
+          <div class="wk-field">
+            <label for="wk-set-en-voice" id="wk-lbl-en-voice">English voice</label>
+            <select id="wk-set-en-voice"></select>
+          </div>
+          <div class="wk-field">
+            <label for="wk-set-de-voice" id="wk-lbl-de-voice">German voice</label>
+            <select id="wk-set-de-voice"></select>
+          </div>
+          <div class="wk-field">
+            <label for="wk-set-ru-voice" id="wk-lbl-ru-voice">Russian voice</label>
+            <select id="wk-set-ru-voice"></select>
+          </div>
+          <div class="wk-btn-row">
+            <button type="button" class="wk-btn" id="wk-test-en">Test EN voice</button>
+            <button type="button" class="wk-btn" id="wk-test-de">Test DE voice</button>
+            <button type="button" class="wk-btn" id="wk-test-ru">Test RU voice</button>
+          </div>
+          <div class="wk-toast" id="wk-voice-toast"></div>
+          <div class="wk-card" id="wk-voices-dir-note" style="font-size:11.5px;color:var(--wk-muted)"></div>
+          <div class="wk-card">
+            <strong>Keyboard shortcuts &amp; voice commands</strong>
+            <div class="wk-shortcuts" style="margin-top:8px">
+              <kbd>Ctrl+Space</kbd><span>Talk / Stop &amp; send</span>
+              <kbd>Esc</kbd><span>Cancel active recording</span>
+              <kbd>Alt+S</kbd><span>Stop active reply &amp; speech</span>
+              <kbd>Alt+C</kbd><span>Toggle Continuous VAD mode</span>
+              <kbd>Alt+M</kbd><span>Toggle Speak replies aloud</span>
+              <kbd>Alt+R</kbd><span>Replay last assistant reply</span>
+              <kbd>Alt+H</kbd><span>Toggle this Host panel</span>
+            </div>
+            <div class="wk-hint" style="margin-top:8px">
+              Say <em>"new session"</em>, <em>"neue Sitzung"</em>, or <em>"новая сессия"</em> to start a fresh chat.
+            </div>
+          </div>
+        </div>
+
+        <div class="wk-tab-pane" data-pane="sandbox">
+          <div class="wk-card" id="wk-sandbox-card">Loading sandbox status…</div>
+          <div class="wk-field">
+            <label for="wk-sandbox-sel">Docker Sandbox</label>
+            <select id="wk-sandbox-sel"></select>
+          </div>
+          <div class="wk-btn-row">
+            <button type="button" class="wk-btn primary" id="wk-sandbox-connect">Connect / Switch</button>
+            <button type="button" class="wk-btn" id="wk-sandbox-restart">Restart Pi Web</button>
+            <button type="button" class="wk-btn" id="wk-sandbox-refresh">Refresh</button>
+          </div>
+          <pre class="wk-log-pre" id="wk-sandbox-logs"></pre>
+        </div>
+
+        <div class="wk-tab-pane" data-pane="browser">
+          <div class="wk-card" id="wk-browser-card">Loading host Chrome status…</div>
+          <div class="wk-btn-row">
+            <button type="button" class="wk-btn" id="wk-browser-close">Close browser window</button>
+            <button type="button" class="wk-btn" id="wk-browser-cookies">Clear cookies</button>
+            <button type="button" class="wk-btn danger" id="wk-browser-reset">Reset profile</button>
+            <button type="button" class="wk-btn" id="wk-browser-refresh">Refresh</button>
+          </div>
+          <div class="wk-toast" id="wk-browser-toast"></div>
+        </div>
+
+        <div class="wk-tab-pane" data-pane="auth">
+          <div class="wk-card" id="wk-docker-auth-card">Click <strong>Check Docker status</strong> to inspect <code>sbx</code> authentication.</div>
+          <div class="wk-btn-row">
+            <button type="button" class="wk-btn" id="wk-docker-check">Check Docker status</button>
+            <button type="button" class="wk-btn primary" id="wk-docker-login">Sign in to Docker (get code)</button>
+            <button type="button" class="wk-btn" id="wk-docker-refresh">Refresh login status</button>
+          </div>
+          <div class="wk-card" id="wk-hf-auth-card">
+            Verify Hugging Face terms for NeuTTS Mini 1 (<a href="https://huggingface.co/neuphonic/neutts-mini-1" target="_blank" rel="noopener noreferrer">open terms</a> · <a href="https://huggingface.co/settings/tokens" target="_blank" rel="noopener noreferrer">tokens</a>).
+          </div>
+          <div class="wk-field">
+            <label for="wk-hf-token">Hugging Face Read Token</label>
+            <input type="password" id="wk-hf-token" placeholder="hf_..." autocomplete="off" />
+          </div>
+          <div class="wk-btn-row">
+            <button type="button" class="wk-btn primary" id="wk-hf-save">Save token &amp; verify</button>
+            <button type="button" class="wk-btn" id="wk-hf-check">Check model access</button>
+          </div>
+          <div class="wk-toast" id="wk-auth-toast"></div>
+        </div>
+
+        <div class="wk-tab-pane" data-pane="prompt">
+          <div class="wk-field">
+            <label for="wk-prompt-box">Instance System Prompt (appended to Pi's built-in prompt)</label>
+            <div class="wk-hint" id="wk-prompt-hint"></div>
+            <textarea id="wk-prompt-box" placeholder="Optional instructions appended to Pi's system prompt…"></textarea>
+          </div>
+          <div class="wk-btn-row">
+            <button type="button" class="wk-btn primary" id="wk-prompt-save">Save &amp; sync to sandbox</button>
+          </div>
+          <div class="wk-toast" id="wk-prompt-toast"></div>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(drawer);
+
+    drawerEls = {
+      drawer,
+      backdrop,
+      subTitle: drawer.querySelector("#wk-drawer-sub"),
+      ttsWarnCard: drawer.querySelector("#wk-tts-warn-card"),
+      voicesDirNote: drawer.querySelector("#wk-voices-dir-note"),
+      langSel: drawer.querySelector("#wk-set-lang"),
+      voiceSel: drawer.querySelector("#wk-set-voice"),
+      speakCb: drawer.querySelector("#wk-set-speak"),
+      whisperSel: drawer.querySelector("#wk-set-whisper"),
+      ttsEngineSel: drawer.querySelector("#wk-set-tts-engine"),
+      enVoiceSel: drawer.querySelector("#wk-set-en-voice"),
+      deVoiceSel: drawer.querySelector("#wk-set-de-voice"),
+      ruVoiceSel: drawer.querySelector("#wk-set-ru-voice"),
+      enVoiceLbl: drawer.querySelector("#wk-lbl-en-voice"),
+      deVoiceLbl: drawer.querySelector("#wk-lbl-de-voice"),
+      ruVoiceLbl: drawer.querySelector("#wk-lbl-ru-voice"),
+      testEnBtn: drawer.querySelector("#wk-test-en"),
+      testDeBtn: drawer.querySelector("#wk-test-de"),
+      testRuBtn: drawer.querySelector("#wk-test-ru"),
+      voiceToast: drawer.querySelector("#wk-voice-toast"),
+      sandboxCard: drawer.querySelector("#wk-sandbox-card"),
+      sandboxSel: drawer.querySelector("#wk-sandbox-sel"),
+      sandboxLogs: drawer.querySelector("#wk-sandbox-logs"),
+      browserCard: drawer.querySelector("#wk-browser-card"),
+      browserToast: drawer.querySelector("#wk-browser-toast"),
+      dockerCard: drawer.querySelector("#wk-docker-auth-card"),
+      hfCard: drawer.querySelector("#wk-hf-auth-card"),
+      hfToken: drawer.querySelector("#wk-hf-token"),
+      authToast: drawer.querySelector("#wk-auth-toast"),
+      promptBox: drawer.querySelector("#wk-prompt-box"),
+      promptHint: drawer.querySelector("#wk-prompt-hint"),
+      promptToast: drawer.querySelector("#wk-prompt-toast"),
+    };
+
+    const setDrawerOpen = (open) => {
+      drawer.classList.toggle("open", open);
+      backdrop.classList.toggle("open", open);
+      if (open) {
+        void refreshHostStatus();
+        void refreshSandboxesList();
+      } else {
+        stopDockerLoginPoll();
+      }
+    };
+
+    drawer.querySelectorAll(".wk-drawer-tabs button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.getAttribute("data-tab");
+        drawer.querySelectorAll(".wk-drawer-tabs button").forEach((b) =>
+          b.classList.toggle("active", b === btn)
+        );
+        drawer.querySelectorAll(".wk-tab-pane").forEach((p) =>
+          p.classList.toggle("active", p.getAttribute("data-pane") === target)
+        );
+      });
+    });
+
+    // Dock handlers
+    const toggleSpeak = (next) => {
+      state.speakEnabled = next;
+      ttsQueue.setConfig({ enabled: next });
+      updateDockButtons();
+      void saveVoiceSettings({ speak: next });
+    };
+
+    dockEls.talkBtn.addEventListener("click", () => {
+      if (state.recording) stopRecording({ cancel: false });
+      else void startRecording({ fromContinuous: false });
+    });
+    dockEls.cancelBtn.addEventListener("click", () => stopRecording({ cancel: true }));
+    dockEls.stopReplyBtn.addEventListener("click", () => void abortActiveReply());
+    dockEls.contBtn.addEventListener("click", () => void toggleContinuous());
+    dockEls.speakBtn.addEventListener("click", () => toggleSpeak(!state.speakEnabled));
+    dockEls.replayBtn.addEventListener("click", () => replayLastAssistantReply());
+    dockEls.hostBtn.addEventListener("click", () => setDrawerOpen(!drawer.classList.contains("open")));
+    drawer.querySelector("#wk-drawer-close").addEventListener("click", () => setDrawerOpen(false));
+    backdrop.addEventListener("click", () => setDrawerOpen(false));
+
+    // Voice settings handlers
+    drawerEls.speakCb.addEventListener("change", () => toggleSpeak(drawerEls.speakCb.checked));
+    for (const [sel, key] of [
+      [drawerEls.langSel, "language"],
+      [drawerEls.voiceSel, "voice"],
+      [drawerEls.whisperSel, "whisper_model"],
+      [drawerEls.ttsEngineSel, "tts_engine"],
+      [drawerEls.enVoiceSel, "en_voice"],
+      [drawerEls.deVoiceSel, "de_voice"],
+      [drawerEls.ruVoiceSel, "ru_voice"],
+    ]) {
+      sel.addEventListener("change", () => void saveVoiceSettings({ [key]: sel.value }));
+    }
+    drawerEls.testEnBtn.addEventListener("click", () => void testVoiceSample("en", drawerEls.testEnBtn));
+    drawerEls.testDeBtn.addEventListener("click", () => void testVoiceSample("de", drawerEls.testDeBtn));
+    drawerEls.testRuBtn.addEventListener("click", () => void testVoiceSample("ru", drawerEls.testRuBtn));
+
+    // Sandbox handlers
+    const connectBtn = drawer.querySelector("#wk-sandbox-connect");
+    connectBtn.addEventListener("click", () =>
+      void withBusy(connectBtn, async () => {
+        const sandbox = drawerEls.sandboxSel.value;
+        if (!sandbox) return;
+        const { ok } = await apiJson("/wk/api/host/sandbox/connect", {
+          method: "POST",
+          body: { sandbox },
+        });
+        if (ok) window.location.reload();
+      })
+    );
+    const restartBtn = drawer.querySelector("#wk-sandbox-restart");
+    restartBtn.addEventListener("click", () =>
+      void withBusy(restartBtn, async () => {
+        const { ok } = await apiJson("/wk/api/host/sandbox/restart", { method: "POST" });
+        if (ok) window.location.reload();
+      })
+    );
+    drawer.querySelector("#wk-sandbox-refresh").addEventListener("click", () => {
+      void refreshHostStatus();
+      void refreshSandboxesList();
+    });
+
+    // Browser handlers
+    for (const [id, action] of [
+      ["#wk-browser-close", "close"],
+      ["#wk-browser-cookies", "clear-cookies"],
+      ["#wk-browser-reset", "reset-profile"],
+    ]) {
+      const btn = drawer.querySelector(id);
+      btn.addEventListener("click", () =>
+        void withBusy(btn, async () => {
+          try {
+            const { data } = await apiJson(`/wk/api/host/browser/${action}`, { method: "POST" });
+            drawerEls.browserToast.textContent = data.message || data.error || "Done.";
+            if (data.browser) renderBrowserCard(data.browser);
+          } catch (err) {
+            drawerEls.browserToast.textContent = `Request failed: ${err}`;
+          }
+        })
+      );
+    }
+    const brRefreshBtn = drawer.querySelector("#wk-browser-refresh");
+    brRefreshBtn.addEventListener("click", () =>
+      void withBusy(brRefreshBtn, async () => {
+        const { ok, data } = await apiJson("/wk/api/host/browser", { cache: "no-store" });
+        if (ok) renderBrowserCard(data);
+      })
+    );
+
+    // Auth handlers
+    const renderDockerResp = (data) => {
+      drawerEls.dockerCard.innerHTML = data.html || escapeHtml(data.message || "");
+      drawerEls.authToast.textContent = data.message || "";
+      if (data.status === "pending_login") startDockerLoginPoll();
+      else stopDockerLoginPoll();
+    };
+    const checkDocker = async (btn) => {
+      await withBusy(btn, async () => {
+        try {
+          const { data } = await apiJson("/wk/api/host/auth/docker", { cache: "no-store" });
+          renderDockerResp(data);
+        } catch (err) {
+          drawerEls.authToast.textContent = `Docker check failed: ${err}`;
+        }
+      });
+    };
+    const dockerCheckBtn = drawer.querySelector("#wk-docker-check");
+    const dockerRefreshBtn = drawer.querySelector("#wk-docker-refresh");
+    const dockerLoginBtn = drawer.querySelector("#wk-docker-login");
+    dockerCheckBtn.addEventListener("click", () => void checkDocker(dockerCheckBtn));
+    dockerRefreshBtn.addEventListener("click", () => void checkDocker(dockerRefreshBtn));
+    dockerLoginBtn.addEventListener("click", () =>
+      void withBusy(dockerLoginBtn, async () => {
+        try {
+          const { data } = await apiJson("/wk/api/host/auth/docker/login", { method: "POST" });
+          renderDockerResp(data);
+        } catch (err) {
+          drawerEls.authToast.textContent = `Docker login failed: ${err}`;
+        }
+      })
+    );
+
+    const hfCheckBtn = drawer.querySelector("#wk-hf-check");
+    hfCheckBtn.addEventListener("click", () =>
+      void withBusy(hfCheckBtn, async () => {
+        try {
+          const { data } = await apiJson("/wk/api/host/auth/hf", { cache: "no-store" });
+          drawerEls.hfCard.innerHTML = data.html || "";
+          drawerEls.authToast.textContent = data.ready ? "Hugging Face access verified." : "Action needed.";
+        } catch (err) {
+          drawerEls.authToast.textContent = `HF check failed: ${err}`;
+        }
+      })
+    );
+    const hfSaveBtn = drawer.querySelector("#wk-hf-save");
+    hfSaveBtn.addEventListener("click", () =>
+      void withBusy(hfSaveBtn, async () => {
+        try {
+          const { ok, data } = await apiJson("/wk/api/host/auth/hf/token", {
+            method: "POST",
+            body: { token: drawerEls.hfToken.value },
+          });
+          if (!ok) {
+            drawerEls.authToast.textContent = data.error || "Could not save token.";
+            return;
+          }
+          drawerEls.hfToken.value = "";
+          drawerEls.hfCard.innerHTML = data.html || "";
+          drawerEls.authToast.textContent = data.message || "Saved.";
+        } catch (err) {
+          drawerEls.authToast.textContent = `Save failed: ${err}`;
+        }
+      })
+    );
+
+    // System prompt handler
+    const promptSaveBtn = drawer.querySelector("#wk-prompt-save");
+    promptSaveBtn.addEventListener("click", () =>
+      void withBusy(promptSaveBtn, async () => {
+        try {
+          const { data } = await apiJson("/wk/api/host/system-prompt", {
+            method: "PUT",
+            body: { text: drawerEls.promptBox.value },
+          });
+          drawerEls.promptToast.textContent = data.message || data.error || "Saved.";
+        } catch (err) {
+          drawerEls.promptToast.textContent = `Save failed: ${err}`;
+        }
+      })
+    );
+
+    // Global keyboard shortcuts & typed-message barge-in
+    document.addEventListener(
+      "keydown",
+      (evt) => {
+        if (
+          evt.key === "Enter" &&
+          !evt.shiftKey &&
+          !evt.isComposing &&
+          evt.target?.tagName === "TEXTAREA" &&
+          !evt.target.closest("#wk-host-drawer") &&
+          String(evt.target.value || "").trim()
+        ) {
+          ttsQueue.clear();
+        }
+      },
+      true
+    );
+
+    window.addEventListener("keydown", (evt) => {
+      if (evt.ctrlKey && !evt.altKey && !evt.metaKey && evt.code === "Space") {
+        evt.preventDefault();
+        if (state.recording) stopRecording({ cancel: false });
+        else void startRecording({ fromContinuous: false });
+        return;
+      }
+      if (evt.key === "Escape" && state.recording) {
+        evt.preventDefault();
+        stopRecording({ cancel: true });
+        return;
+      }
+      if (evt.altKey && !evt.ctrlKey && !evt.metaKey) {
+        const key = evt.key.toLowerCase();
+        if (key === "c") {
+          evt.preventDefault();
+          void toggleContinuous();
+        } else if (key === "m") {
+          evt.preventDefault();
+          dockEls.speakBtn.click();
+        } else if (key === "r") {
+          evt.preventDefault();
+          replayLastAssistantReply();
+        } else if (key === "s") {
+          evt.preventDefault();
+          void abortActiveReply();
+        } else if (key === "h") {
+          evt.preventDefault();
+          setDrawerOpen(!drawer.classList.contains("open"));
+        }
+      }
+    });
+
+    window.addEventListener("pagehide", () => {
+      stopDockerLoginPoll();
+      vad.stop();
+      ttsQueue.clear();
+    });
+
+    window.__wkHostExtension = {
+      startRecording,
+      stopRecording,
+      abortActiveReply,
+      toggleContinuous,
+      replayLastAssistantReply,
+      refreshHostStatus,
+      ttsQueue,
+      SentenceSplitter,
+      ContinuousVad,
+    };
+
+    void refreshHostStatus();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", buildUi, { once: true });
+  } else {
+    buildUi();
+  }
+})();

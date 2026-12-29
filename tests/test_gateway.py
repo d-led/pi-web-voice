@@ -1,0 +1,196 @@
+"""Tests for pi_web_voice gateway, HTML/SSE proxy, voice endpoints, and token auth."""
+
+from __future__ import annotations
+
+import base64
+from pathlib import Path
+
+import httpx
+import pytest
+from local_speech_server.speech.whisper import Transcription
+from starlette.testclient import TestClient
+
+from pi_web_voice import (
+    StaticUpstreamBridge,
+    VoiceGatewayState,
+    create_pi_web_gateway,
+    inject_extension_assets,
+    should_inject_html,
+    validate_bind_security,
+)
+
+
+class _StubTranscriber:
+    model_name = "small"
+    is_loaded = True
+    is_loading = False
+    effective_device = "cpu"
+    load_warning = None
+
+    def set_model(self, name: str) -> bool:
+        self.model_name = name
+        return True
+
+    def transcribe(self, path: str, language: str | None = None) -> Transcription:
+        assert Path(path).is_file()
+        return Transcription(text="new session check status", language="en", probability=0.99)
+
+
+class _StubSpeaker:
+    def __init__(self, voices_dir: Path, engine: str = "piper") -> None:
+        self.voices_dir = voices_dir
+        self.engine = engine
+
+    def set_engine(self, engine: str) -> None:
+        self.engine = engine
+
+    def set_voice(self, lang: str, voice: str) -> None:
+        pass
+
+    def selected_filename(self, lang: str) -> str:
+        return f"{lang}_default.onnx"
+
+    def synthesize(self, text: str, lang: str, out_path: Path, engine: str | None = None) -> float:
+        out_path.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+        return 0.5
+
+
+def _mock_upstream_client() -> httpx.AsyncClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html; charset=utf-8"},
+                content=b"<html><body><div id='root'>Pi Web</div></body></html>",
+            )
+        if request.url.path == "/api/agent/1/events":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=b'data: {"type":"text_delta","delta":"Hello"}\n\n',
+            )
+        if request.url.path == "/redirect":
+            return httpx.Response(
+                302,
+                headers={"location": "http://127.0.0.1:30141/sessions"},
+            )
+        return httpx.Response(200, json={"path": request.url.path})
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+def test_html_injection_is_idempotent():
+    raw = b"<html><body><p>Hi</p></body></html>"
+    once = inject_extension_assets(raw)
+    assert b"/wk/assets/wilhelm-extension.js" in once
+    assert b"/wk/assets/wilhelm-extension.css" in once
+    assert inject_extension_assets(once) == once
+    assert should_inject_html("/", "text/html; charset=utf-8") is True
+    assert should_inject_html("/api/test", "text/html") is False
+    assert should_inject_html("/html-preview/1", "text/html") is False
+
+
+def test_bind_security_policy():
+    assert validate_bind_security("127.0.0.1") is None
+    with pytest.raises(ValueError, match="Refusing to bind"):
+        validate_bind_security("0.0.0.0", allow_remote=False)
+    warn = validate_bind_security("0.0.0.0", allow_remote=True, auth_token=None)
+    assert warn and "WARNING" in warn
+    assert validate_bind_security("0.0.0.0", allow_remote=True, auth_token="secret") is None
+
+
+def test_gateway_proxy_and_voice_endpoints(tmp_path):
+    state = VoiceGatewayState(
+        voices_dir=tmp_path,
+        tts_dir=tmp_path / "tts",
+        settings_path=tmp_path / "settings.json",
+        system_prompt_file=tmp_path / "system_prompt.txt",
+        transcriber=_StubTranscriber(),
+        speaker=_StubSpeaker(tmp_path),
+    )
+    bridge = StaticUpstreamBridge("http://127.0.0.1:30141", probe_fn=lambda _u: True)
+    app = create_pi_web_gateway(state, bridge, http_client=_mock_upstream_client())
+
+    with TestClient(app) as client:
+        # Proxied HTML gets Voice Dock CSS/JS injected
+        home = client.get("/")
+        assert home.status_code == 200
+        assert "/wk/assets/wilhelm-extension.js" in home.text
+        assert "/wk/assets/wilhelm-extension.css" in home.text
+
+        # Static extension assets
+        assert client.get("/wk/assets/wilhelm-extension.js").status_code == 200
+        assert client.get("/wk/assets/wilhelm-extension.css").status_code == 200
+        assert client.get("/wk/assets/nope.js").status_code == 404
+
+        # SSE stream passes through cleanly
+        sse = client.get("/api/agent/1/events")
+        assert sse.status_code == 200
+        assert "text/event-stream" in sse.headers["content-type"]
+        assert "text_delta" in sse.text
+
+        # Upstream redirects stay on gateway origin
+        redir = client.get("/redirect", follow_redirects=False)
+        assert redir.status_code == 302
+        assert redir.headers["location"] == "/sessions"
+
+        # Status & settings persistence
+        status = client.get("/wk/api/status").json()
+        assert status["bridge"]["status"] == "ready"
+        upd = client.post("/wk/api/settings", json={"language": "de", "speak": True})
+        assert upd.status_code == 200
+        assert upd.json()["settings"]["values"]["language"] == "de"
+
+        # STT parses "new session" voice command
+        stt = client.post(
+            "/wk/api/stt/transcribe",
+            json={"audio_b64": base64.b64encode(b"audio").decode("ascii")},
+        )
+        assert stt.status_code == 200
+        body = stt.json()
+        assert body["new_session"] is True
+        assert body["prompt_text"] == "check status"
+
+        # TTS synthesize & test
+        wav = client.post("/wk/api/tts/synthesize", json={"text": "Hello **world**!"})
+        assert wav.status_code == 200
+        assert wav.headers["content-type"] == "audio/wav"
+        assert client.post("/wk/api/tts/test", json={"language": "en"}).status_code == 200
+
+        # System prompt round-trip
+        sp = client.put("/wk/api/host/system-prompt", json={"text": "Be concise."})
+        assert sp.status_code == 200
+        assert client.get("/wk/api/host/system-prompt").json()["text"] == "Be concise."
+
+        # Health endpoints
+        assert client.get("/healthz").status_code == 200
+        assert client.get("/readyz").status_code == 200
+
+    state.close()
+
+
+def test_gateway_token_auth(tmp_path):
+    state = VoiceGatewayState(
+        voices_dir=tmp_path,
+        tts_dir=tmp_path / "tts",
+        transcriber=_StubTranscriber(),
+        speaker=_StubSpeaker(tmp_path),
+    )
+    bridge = StaticUpstreamBridge("http://127.0.0.1:30141", probe_fn=lambda _u: True)
+    app = create_pi_web_gateway(
+        state,
+        bridge,
+        auth_token="s3cr3t",
+        http_client=_mock_upstream_client(),
+    )
+    with TestClient(app) as client:
+        assert client.get("/healthz").status_code == 200
+        assert client.get("/wk/api/status").status_code == 401
+        assert (
+            client.get("/wk/api/status", headers={"Authorization": "Bearer s3cr3t"}).status_code
+            == 200
+        )
+        res = client.get("/wk/api/status?token=s3cr3t")
+        assert res.status_code == 200
+        assert "wk_auth_token=s3cr3t" in res.headers.get("set-cookie", "")
+    state.close()

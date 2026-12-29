@@ -1,0 +1,45 @@
+# pi-web-voice
+
+Local **EN / DE / RU Voice Dock** browser extension and zero-buffer HTTP/SSE reverse-proxy gateway for [`@agegr/pi-web`](https://github.com/agegr/pi-web).
+
+All microphone audio, speech recognition, and speech synthesis stay strictly on your host machine; only recognized text is sent to `@agegr/pi-web` (whether running locally or inside a Docker Sandbox such as `ghcr.io/zubtsov/my-pi`).
+
+## Features
+
+- **Voice Dock overlay** injected automatically into `@agegr/pi-web` HTML responses (no fork of `pi-web` needed):
+  - Push-to-talk / Cancel, Continuous VAD hands-free mode, keyboard shortcuts
+  - Streaming sentence-by-sentence local TTS playback with prefetched audio queue
+  - Instant barge-in mute & steering while Pi is thinking or speaking
+  - Replay last assistant reply
+  - Voice command for new sessions (`"new session"`, `"neue Session"` / `"neue Sitzung"`, `"новая сессия"` / `"новую сессию"`)
+- **Zero-buffer SSE reverse proxy** preserving upstream cookies, CSRF `Origin`/`Host`/`Referer` alignment, and redirect rewriting.
+- **Flexible speech backend** powered by [`zubtsov/local-speech-server`](https://github.com/zubtsov/local-speech-server) either in-process or over loopback HTTP (`--speech-server-url`).
+- **Pluggable host hooks** for embedding inside a sandbox orchestrator (sandbox switcher, Docker login, host browser MCP controls, editable `APPEND_SYSTEM.md` prompt, health/metrics).
+
+## Quick start
+
+```bash
+# 1. Start @agegr/pi-web (locally or inside a Docker Sandbox published to 127.0.0.1:30141)
+npx @agegr/pi-web@latest --port 30141 --no-open
+
+# 2. Run pi-web-voice in front of it
+uvx --from git+https://github.com/zubtsov/pi-web-voice pi-web-voice --pi-web-url http://127.0.0.1:30141
+
+# Or share a running local-speech-server instance:
+pi-web-voice --pi-web-url http://127.0.0.1:30141 --speech-server-url http://127.0.0.1:7900
+```
+
+Open `http://127.0.0.1:7860` in Chrome/Edge and allow microphone access.
+
+## Development
+
+```bash
+uv sync
+uv run pytest
+uv run ruff check src tests
+uv run ruff format --check src tests
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
