@@ -202,3 +202,49 @@ def test_cli_parser_defaults():
     args = build_parser().parse_args([])
     assert args.port == 7860
     assert args.tts_engine == "piper"
+
+
+def test_remote_speaker_missing_engine_modules(tmp_path):
+    class _RemoteStubSpeaker(_StubSpeaker):
+        endpoint = "http://127.0.0.1:7900"
+
+        def __init__(self, voices_dir: Path, missing: dict[str, list[str]]) -> None:
+            super().__init__(voices_dir, engine="neutts-mini")
+            self._missing = missing
+
+        def missing_engine_modules(self, engine: str | None = None) -> list[str]:
+            return list(self._missing.get(engine or self.engine, []))
+
+    ready_speaker = _RemoteStubSpeaker(tmp_path, {"neutts-mini": []})
+    state = VoiceGatewayState(
+        voices_dir=tmp_path,
+        tts_dir=tmp_path / "tts",
+        transcriber=_StubTranscriber(),
+        speaker=ready_speaker,
+    )
+    bridge = StaticUpstreamBridge("http://127.0.0.1:30141", probe_fn=lambda _u: True)
+    app = create_pi_web_gateway(state, bridge, http_client=_mock_upstream_client())
+    with TestClient(app) as client:
+        status = client.get("/wk/api/status").json()
+        assert status["tts"]["engine"] == "neutts-mini"
+        assert status["tts"]["missing_modules"] == []
+        assert status["settings"]["missing_engine_modules"] == []
+        assert status["settings"]["remote_speech_server"] is True
+    state.close()
+
+    missing_speaker = _RemoteStubSpeaker(tmp_path, {"neutts-mini": ["neutts"]})
+    state2 = VoiceGatewayState(
+        voices_dir=tmp_path,
+        tts_dir=tmp_path / "tts2",
+        transcriber=_StubTranscriber(),
+        speaker=missing_speaker,
+    )
+    app2 = create_pi_web_gateway(state2, bridge, http_client=_mock_upstream_client())
+    with TestClient(app2) as client:
+        status2 = client.get("/wk/api/status").json()
+        assert status2["tts"]["missing_modules"] == ["neutts"]
+        assert status2["settings"]["missing_engine_modules"] == ["neutts"]
+        note = state2.set_tts_engine("neutts-mini", preload=False)
+        assert "local-speech-server[neutts-tts]" in note
+        assert "uv sync --extra" not in note
+    state2.close()

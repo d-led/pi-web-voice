@@ -1190,8 +1190,11 @@
       const missing = settingsPayload.missing_engine_modules || [];
       if (missing.length) {
         const extra = settingsPayload.engine_extra;
+        const engineId = vals.tts_engine || "";
         const hint = extra
-          ? `Run <code>uv sync --extra ${escapeHtml(extra)}</code> or restart with <code>.\\start.ps1 --tts-engine ${escapeHtml(vals.tts_engine || "")}</code>.`
+          ? settingsPayload.remote_speech_server
+            ? `Restart <code>local-speech-server</code> with extra <code>${escapeHtml(extra)}</code> (e.g. <code>uvx --from "local-speech-server[${escapeHtml(extra)}] @ git+https://github.com/zubtsov/local-speech-server.git" local-speech-server --tts-engine ${escapeHtml(engineId)}</code>).`
+            : `Install extra <code>${escapeHtml(extra)}</code> (e.g. <code>uv sync --extra ${escapeHtml(extra)}</code>) and restart.`
           : "Install the required package and restart.";
         drawerEls.ttsWarnCard.innerHTML =
           `<strong>TTS extra missing:</strong> <code>${escapeHtml(missing.join(", "))}</code>. ${hint}`;

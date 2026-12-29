@@ -17,11 +17,12 @@ from local_speech_server.options import (
 from local_speech_server.tts import (
     engine_info,
     engine_languages,
-    missing_engine_modules,
     normalize_engine_id,
 )
 from starlette.requests import Request
 from starlette.responses import Response
+
+from pi_web_voice.state import speaker_missing_engine_modules
 
 logger = logging.getLogger(__name__)
 
@@ -164,7 +165,8 @@ class VoicePreferences:
             "engine_languages": list(engine_languages(engine)),
             "voices_dir": str(self._state.speaker.voices_dir),
             "server_persisted": bool(store is not None and store.enabled),
-            "missing_engine_modules": list(missing_engine_modules(engine)),
+            "remote_speech_server": hasattr(self._state.speaker, "endpoint"),
+            "missing_engine_modules": speaker_missing_engine_modules(self._state.speaker, engine),
             "engine_extra": engine_info(engine).extra_name,
         }
 

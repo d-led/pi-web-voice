@@ -22,7 +22,6 @@ from local_speech_server.tts import (
     TtsDependencyMissingError,
     engine_info,
     engine_languages,
-    missing_engine_modules,
     normalize_engine_id,
 )
 from starlette.applications import Starlette
@@ -38,6 +37,7 @@ from pi_web_voice.preferences import (
 )
 from pi_web_voice.proxy import PiWebProxy
 from pi_web_voice.security import TokenAuthMiddleware
+from pi_web_voice.state import speaker_missing_engine_modules
 
 __all__ = ["SETTINGS_COOKIE_NAME", "create_pi_web_gateway"]
 
@@ -167,7 +167,7 @@ class _PiWebGateway:
                     "engine": engine,
                     "label": engine_info(engine).label,
                     "languages": list(engine_languages(engine)),
-                    "missing_modules": list(missing_engine_modules(engine)),
+                    "missing_modules": speaker_missing_engine_modules(self._state.speaker, engine),
                     "extra_name": engine_info(engine).extra_name,
                     "voices_dir": str(self._state.speaker.voices_dir),
                 },

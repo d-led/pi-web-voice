@@ -26,6 +26,14 @@ from pi_web_voice.settings_store import SettingsStore
 logger = logging.getLogger(__name__)
 
 
+def speaker_missing_engine_modules(speaker: Any, engine: str) -> list[str]:
+    """Check missing TTS modules via remote speech server when available, else locally."""
+    checker = getattr(speaker, "missing_engine_modules", None)
+    if callable(checker):
+        return [str(m) for m in checker(engine)]
+    return list(missing_engine_modules(engine))
+
+
 @dataclass
 class GatewayIdentity:
     instance_id: str = "default"
@@ -219,9 +227,18 @@ class VoiceGatewayState:
         else:
             self.speaker.engine = engine
         info = engine_info(engine)
-        missing = missing_engine_modules(engine)
+        missing = speaker_missing_engine_modules(self.speaker, engine)
         if missing:
-            extra_hint = f" (uv sync --extra {info.extra_name})" if info.extra_name else ""
+            if info.extra_name:
+                if hasattr(self.speaker, "endpoint"):
+                    extra_hint = (
+                        f' (restart local-speech-server with "local-speech-server[{info.extra_name}] '
+                        '@ git+https://github.com/zubtsov/local-speech-server.git")'
+                    )
+                else:
+                    extra_hint = f" (uv sync --extra {info.extra_name})"
+            else:
+                extra_hint = ""
             return f"Switched to {info.short_name}, but missing modules: {', '.join(missing)}{extra_hint}."
         if preload:
             self.schedule_tts_preload(engine)
