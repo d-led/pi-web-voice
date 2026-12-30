@@ -635,6 +635,7 @@
     transcribing: false,
     recordingUsesPreRoll: false,
     speakEnabled: true,
+    conciseVoice: false,
     bargeInMode: "steer",
     suppressTtsUntilNextMessage: false,
     voiceChoice: "en",
@@ -643,6 +644,11 @@
     fallbackLang: "en",
     sttLoaded: false,
     lastAssistantText: "",
+    lastSpokenText: "",
+    turnAssistantText: "",
+    turnHasSpoken: false,
+    compressGen: 0,
+    compressAbortCtrl: null,
     currentAssistantBuffer: "",
     splitter: new SentenceSplitter(),
     settings: null,
@@ -663,6 +669,70 @@
     (msg) => setStatus(msg),
     () => updateDockButtons()
   );
+
+  function cancelPendingCompression() {
+    state.compressGen += 1;
+    if (state.compressAbortCtrl) {
+      try {
+        state.compressAbortCtrl.abort();
+      } catch (e) {}
+      state.compressAbortCtrl = null;
+    }
+  }
+
+  const _origTtsClear = ttsQueue.clear.bind(ttsQueue);
+  ttsQueue.clear = () => {
+    cancelPendingCompression();
+    _origTtsClear();
+  };
+
+  async function speakConciseReply(finalText) {
+    const trimmed = String(finalText || "").trim();
+    if (!trimmed || !state.speakEnabled) return;
+    cancelPendingCompression();
+    const gen = state.compressGen;
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    state.compressAbortCtrl = ctrl;
+    setStatus("Summarizing reply…");
+    try {
+      const res = await fetch("/wk/api/tts/compress", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: ctrl ? ctrl.signal : undefined,
+        body: JSON.stringify({
+          text: trimmed,
+          voice: state.voiceChoice,
+          fallback_language: state.fallbackLang,
+          session_id: state.activeSessionId || "",
+          cwd: state.activeSessionCwd || "",
+        }),
+      });
+      if (gen !== state.compressGen || !state.speakEnabled) return;
+      let spoken = trimmed;
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        if (typeof data?.text === "string" && data.text.trim()) {
+          spoken = data.text.trim();
+        }
+        if (typeof data?.language === "string" && data.language) {
+          state.fallbackLang = data.language;
+        }
+      }
+      if (gen !== state.compressGen || !state.speakEnabled) return;
+      state.lastSpokenText = spoken;
+      ttsQueue.enqueue(spoken, state.fallbackLang);
+    } catch (e) {
+      if (gen !== state.compressGen || !state.speakEnabled) return;
+      if (e && e.name === "AbortError") return;
+      state.lastSpokenText = trimmed;
+      ttsQueue.enqueue(trimmed, state.fallbackLang);
+    } finally {
+      if (state.compressAbortCtrl === ctrl) state.compressAbortCtrl = null;
+      if (gen === state.compressGen && !ttsQueue.hasActiveOrQueued) {
+        setStatus("Ready");
+      }
+    }
+  }
 
   const vad = new ContinuousVad({
     isRecording: () => state.recording,
@@ -699,10 +769,15 @@
           vad.onSessionChanged();
         }
         return;
+      case "agent_start":
+        state.turnAssistantText = "";
+        state.turnHasSpoken = false;
+        return;
       case "message_start":
         if (payload.message?.role === "assistant") {
           state.isStreaming = true;
           state.suppressTtsUntilNextMessage = false;
+          state.turnHasSpoken = false;
           state.currentAssistantBuffer = "";
           state.splitter.reset();
           updateDockButtons();
@@ -713,7 +788,7 @@
         if (ev?.type === "text_delta" && typeof ev.delta === "string" && ev.delta) {
           state.isStreaming = true;
           state.currentAssistantBuffer += ev.delta;
-          if (!state.suppressTtsUntilNextMessage) {
+          if (!state.conciseVoice && !state.suppressTtsUntilNextMessage) {
             for (const s of state.splitter.feed(ev.delta)) {
               ttsQueue.enqueue(s, state.fallbackLang);
             }
@@ -724,37 +799,57 @@
       case "message_end": {
         const msg = payload.message;
         if (msg?.role === "assistant") {
-          if (!state.suppressTtsUntilNextMessage) {
+          if (!state.conciseVoice && !state.suppressTtsUntilNextMessage) {
             for (const tail of state.splitter.flush()) ttsQueue.enqueue(tail, state.fallbackLang);
           } else {
             state.splitter.reset();
           }
-          if (state.currentAssistantBuffer.trim()) {
-            state.lastAssistantText = state.currentAssistantBuffer.trim();
-          } else if (Array.isArray(msg.content)) {
-            const joined = msg.content
+          let finalMsgText = state.currentAssistantBuffer.trim();
+          if (!finalMsgText && Array.isArray(msg.content)) {
+            finalMsgText = msg.content
               .filter((b) => b?.type === "text" && typeof b.text === "string")
               .map((b) => b.text)
               .join(" ")
               .trim();
-            if (joined) state.lastAssistantText = joined;
+          }
+          if (finalMsgText) {
+            state.lastAssistantText = finalMsgText;
+            state.turnAssistantText = finalMsgText;
           }
         }
         return;
       }
       case "agent_settled":
       case "prompt_done":
-      case "agent_end":
+      case "agent_end": {
         state.isStreaming = false;
-        if (!state.suppressTtsUntilNextMessage && !payload.aborted) {
+        const suppressed = state.suppressTtsUntilNextMessage;
+        state.suppressTtsUntilNextMessage = false;
+        if (payload.aborted) {
+          state.splitter.reset();
+          state.turnAssistantText = "";
+          state.turnHasSpoken = true;
+          ttsQueue.clear();
+          updateDockButtons();
+          return;
+        }
+        if (state.conciseVoice) {
+          state.splitter.reset();
+          const finalText = (state.turnAssistantText || state.currentAssistantBuffer).trim();
+          if (!suppressed && !state.turnHasSpoken && finalText && state.speakEnabled) {
+            state.turnHasSpoken = true;
+            state.turnAssistantText = "";
+            state.currentAssistantBuffer = "";
+            void speakConciseReply(finalText);
+          }
+        } else if (!suppressed) {
           for (const tail of state.splitter.flush()) ttsQueue.enqueue(tail, state.fallbackLang);
         } else {
           state.splitter.reset();
         }
-        state.suppressTtsUntilNextMessage = false;
-        if (payload.aborted) ttsQueue.clear();
         updateDockButtons();
         return;
+      }
       default:
         return;
     }
@@ -1504,7 +1599,7 @@
   }
 
   function replayLastAssistantReply() {
-    let text = state.lastAssistantText;
+    let text = (state.conciseVoice && state.lastSpokenText) || state.lastAssistantText;
     if (!text) {
       const nodes = document.querySelectorAll('[data-role="assistant"], .prose, article');
       for (let i = nodes.length - 1; i >= 0; i--) {
@@ -1600,6 +1695,7 @@
     state.languageChoice = vals.language || "en";
     state.voiceChoice = vals.voice || "en";
     state.speakEnabled = vals.speak !== false;
+    state.conciseVoice = Boolean(vals.concise_voice);
     state.bargeInMode = vals.barge_in_mode || "steer";
     state.engineLanguages = Array.isArray(settingsPayload.engine_languages)
       ? settingsPayload.engine_languages
@@ -1613,6 +1709,7 @@
     populateSelect(drawerEls.whisperSel, opts.whisper_model, vals.whisper_model);
     populateSelect(drawerEls.ttsEngineSel, opts.tts_engine, vals.tts_engine);
     drawerEls.speakCb.checked = state.speakEnabled;
+    if (drawerEls.conciseCb) drawerEls.conciseCb.checked = state.conciseVoice;
 
     for (const [key, sel, lbl] of [
       ["en_voice", drawerEls.enVoiceSel, drawerEls.enVoiceLbl],
@@ -1985,6 +2082,8 @@
         <div class="wk-tab-pane active" data-pane="voice">
           <div class="wk-card wk-warn-card" id="wk-tts-warn-card" style="display:none"></div>
           <label class="wk-check"><input type="checkbox" id="wk-set-speak" checked /> Speak replies aloud</label>
+          <label class="wk-check"><input type="checkbox" id="wk-set-concise" /> Concise voice replies (~10s)</label>
+          <div class="wk-hint" style="margin-top:-6px">When checked, speak only the final reply, compressed via the LLM to last under ~10 seconds.</div>
           <div class="wk-field">
             <label for="wk-set-lang">Recognition language</label>
             <select id="wk-set-lang"></select>
@@ -2101,6 +2200,7 @@
       voiceSel: drawer.querySelector("#wk-set-voice"),
       bargeInSel: drawer.querySelector("#wk-set-barge-in"),
       speakCb: drawer.querySelector("#wk-set-speak"),
+      conciseCb: drawer.querySelector("#wk-set-concise"),
       whisperSel: drawer.querySelector("#wk-set-whisper"),
       ttsEngineSel: drawer.querySelector("#wk-set-tts-engine"),
       enVoiceSel: drawer.querySelector("#wk-set-en-voice"),
@@ -2171,6 +2271,10 @@
 
     // Voice settings handlers
     drawerEls.speakCb.addEventListener("change", () => toggleSpeak(drawerEls.speakCb.checked));
+    drawerEls.conciseCb.addEventListener("change", () => {
+      state.conciseVoice = Boolean(drawerEls.conciseCb.checked);
+      void saveVoiceSettings({ concise_voice: state.conciseVoice });
+    });
     for (const [sel, key] of [
       [drawerEls.langSel, "language"],
       [drawerEls.voiceSel, "voice"],
@@ -2376,6 +2480,8 @@
       streamPartialTranscript,
       submitPromptToPiWeb,
       handleAgentEvent,
+      speakConciseReply,
+      cancelPendingCompression,
       state,
       vad,
       ttsQueue,

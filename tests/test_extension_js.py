@@ -212,6 +212,19 @@ const sandbox = {
         json: async () => ({ text: "streaming live words", display_text: "streaming live words", partial: true }),
       };
     }
+    if (url === "/wk/api/tts/compress") {
+      const reqBody = JSON.parse(init?.body || "{}");
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          text: "Compressed final answer.",
+          compressed: true,
+          language: reqBody.voice || "en",
+          source: "pi_web_llm",
+        }),
+      };
+    }
     return { ok: true, status: 200, json: async () => ({}) };
   },
   document: {
@@ -526,6 +539,45 @@ vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
   assert.ok(detectedButtons.sendBtn, "Built-in Send button must still be found");
   assert.notEqual(detectedButtons.sendBtn, inlineTalk, "Inline Talk button must never be mistaken for Send");
   assert.notEqual(detectedButtons.sendBtn, inlineCancel, "Inline Cancel button must never be mistaken for Send");
+
+  // 12. Concise voice mode suppresses intermediate messages and speaks only the compressed
+  //     final assistant message once on turn completion.
+  const conciseSpoken = [];
+  ext.ttsQueue.enqueue = (s) => conciseSpoken.push(s);
+  fetchCalls.length = 0;
+  ext.state.speakEnabled = true;
+  ext.state.conciseVoice = true;
+  ext.state.suppressTtsUntilNextMessage = false;
+  ext.handleAgentEvent("sess-1", { type: "agent_start" });
+  // Intermediate pre-tool assistant message must NOT be spoken.
+  ext.handleAgentEvent("sess-1", { type: "message_start", message: { role: "assistant" } });
+  ext.handleAgentEvent("sess-1", {
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", delta: "Let me check the files first. " },
+  });
+  ext.handleAgentEvent("sess-1", { type: "message_end", message: { role: "assistant" } });
+  assert.deepEqual(conciseSpoken, [], "Intermediate message must stay silent in concise mode");
+
+  // Final assistant message streams silently, then compresses & speaks once on agent_end/agent_settled.
+  ext.handleAgentEvent("sess-1", { type: "message_start", message: { role: "assistant" } });
+  ext.handleAgentEvent("sess-1", {
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", delta: "Here is a very long detailed final explanation." },
+  });
+  ext.handleAgentEvent("sess-1", { type: "message_end", message: { role: "assistant" } });
+  assert.deepEqual(conciseSpoken, [], "Final message must wait until turn completes before compressing");
+
+  ext.handleAgentEvent("sess-1", { type: "agent_end" });
+  // Subsequent duplicate completion events (prompt_done / agent_settled) must not double-speak.
+  ext.handleAgentEvent("sess-1", { type: "agent_settled" });
+  await new Promise((r) => setTimeout(r, 20));
+  const compressCalls = fetchCalls.filter((c) => c.url === "/wk/api/tts/compress");
+  assert.equal(compressCalls.length, 1, "Final message must be sent to /wk/api/tts/compress exactly once");
+  assert.equal(
+    JSON.parse(compressCalls[0].init.body).text,
+    "Here is a very long detailed final explanation."
+  );
+  assert.deepEqual(conciseSpoken, ["Compressed final answer."]);
 
   console.log("JS_EXTENSION_TESTS_OK");
 })().catch((err) => {

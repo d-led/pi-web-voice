@@ -139,15 +139,22 @@ def test_gateway_proxy_and_voice_endpoints(tmp_path):
         assert status["bridge"]["status"] == "ready"
         assert status["settings"]["values"]["language"] == "en"
         assert status["settings"]["values"]["voice"] == "en"
+        assert status["settings"]["values"]["concise_voice"] is False
         assert status["settings"]["values"]["barge_in_mode"] == "steer"
         barge_opts = [o["value"] for o in status["settings"]["options"]["barge_in_mode"]]
         assert barge_opts == ["steer", "followup", "abort"]
         upd = client.post(
             "/wk/api/settings",
-            json={"language": "de", "speak": True, "barge_in_mode": "followup"},
+            json={
+                "language": "de",
+                "speak": True,
+                "concise_voice": True,
+                "barge_in_mode": "followup",
+            },
         )
         assert upd.status_code == 200
         assert upd.json()["settings"]["values"]["language"] == "de"
+        assert upd.json()["settings"]["values"]["concise_voice"] is True
         assert upd.json()["settings"]["values"]["barge_in_mode"] == "followup"
         # Invalid barge_in_mode is ignored without clobbering current value.
         bad = client.post("/wk/api/settings", json={"barge_in_mode": "invalid"})
@@ -365,3 +372,112 @@ def test_remote_speaker_missing_engine_modules(tmp_path):
         assert "local-speech-server[kartoffel-tts]" in note
         assert "uv sync --extra" not in note
     state2.close()
+
+
+def test_tts_compress_short_circuit_pi_web_and_fallback(tmp_path):
+    deleted_ids: list[str] = []
+    created_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/agent/sess-1":
+            return httpx.Response(
+                200,
+                json={
+                    "running": True,
+                    "state": {
+                        "cwd": "/workspace",
+                        "model": {"provider": "meta", "id": "muse-ember-1.1"},
+                    },
+                },
+            )
+        if request.url.path == "/api/agent/new":
+            import json as _json
+
+            created_bodies.append(_json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"success": True, "sessionId": "tmp-compress-1"})
+        if request.url.path == "/api/agent/tmp-compress-1/events":
+            sse = (
+                b'data: {"type":"message_update","assistantMessageEvent":'
+                b'{"type":"text_delta","delta":"Summary: Your build passed and all eighteen tests are green."}}\n\n'
+                b'data: {"type":"agent_end"}\n\n'
+            )
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=sse,
+            )
+        if request.url.path == "/api/agent/tmp-compress-1":
+            return httpx.Response(200, json={"success": True})
+        if request.url.path == "/api/sessions/delete":
+            import json as _json
+
+            deleted_ids.extend(_json.loads(request.content.decode("utf-8")).get("ids") or [])
+            return httpx.Response(200, json={"deleted": True})
+        return httpx.Response(404)
+
+    state = VoiceGatewayState(
+        voices_dir=tmp_path,
+        tts_dir=tmp_path / "tts",
+        settings_path=tmp_path / "settings.json",
+        transcriber=_StubTranscriber(),
+        speaker=_StubSpeaker(tmp_path),
+    )
+    bridge = StaticUpstreamBridge("http://127.0.0.1:30141", probe_fn=lambda _u: True)
+    app = create_pi_web_gateway(
+        state, bridge, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    with TestClient(app) as client:
+        # Already short message short-circuits without creating an LLM session
+        short_resp = client.post("/wk/api/tts/compress", json={"text": "All tests passed."})
+        assert short_resp.status_code == 200
+        assert short_resp.json()["source"] == "short_circuit"
+        assert short_resp.json()["text"] == "All tests passed."
+        assert created_bodies == []
+
+        # Long message invokes ephemeral tool-less pi-web LLM call and cleans up temp session
+        long_text = (
+            "I checked the entire repository, updated the configuration files, rebuilt the Docker "
+            "containers, verified all eighteen unit tests across gateway and extension suites, "
+            "and confirmed there are zero lint or formatting issues remaining in the project."
+        )
+        comp = client.post(
+            "/wk/api/tts/compress",
+            json={"text": long_text, "session_id": "sess-1", "voice": "en"},
+        )
+        assert comp.status_code == 200
+        body = comp.json()
+        assert body["source"] == "pi_web_llm"
+        assert body["compressed"] is True
+        assert body["text"] == "Your build passed and all eighteen tests are green."
+        assert len(created_bodies) == 1
+        assert created_bodies[0]["toolNames"] == []
+        assert created_bodies[0]["thinkingLevel"] == "off"
+        assert created_bodies[0]["provider"] == "meta"
+        assert created_bodies[0]["modelId"] == "muse-ember-1.1"
+        assert deleted_ids == ["tmp-compress-1"]
+    state.close()
+
+    # Fallback trims cleanly when upstream is unavailable
+    state_fb = VoiceGatewayState(
+        voices_dir=tmp_path,
+        tts_dir=tmp_path / "tts-fb",
+        transcriber=_StubTranscriber(),
+        speaker=_StubSpeaker(tmp_path),
+    )
+    bridge_down = StaticUpstreamBridge("http://127.0.0.1:30141", probe_fn=lambda _u: False)
+    app_fb = create_pi_web_gateway(state_fb, bridge_down, http_client=_mock_upstream_client())
+    with TestClient(app_fb) as client:
+        fb = client.post(
+            "/wk/api/tts/compress",
+            json={
+                "text": (
+                    "First sentence is concise and clear. "
+                    + " ".join(["extra"] * 40)
+                    + " final words."
+                )
+            },
+        )
+        assert fb.status_code == 200
+        assert fb.json()["source"] == "fallback"
+        assert fb.json()["text"] == "First sentence is concise and clear."
+    state_fb.close()

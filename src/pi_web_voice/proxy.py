@@ -140,13 +140,15 @@ class PiWebProxy:
         self._owns_client = http_client is None
         self._client = http_client
 
-    def _get_client(self) -> httpx.AsyncClient:
+    def get_client(self) -> httpx.AsyncClient:
         if self._client is None:
             self._client = httpx.AsyncClient(
                 follow_redirects=False,
                 timeout=httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0),
             )
         return self._client
+
+    _get_client = get_client
 
     async def aclose(self) -> None:
         if self._owns_client and self._client is not None:

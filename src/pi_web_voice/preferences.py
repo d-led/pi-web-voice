@@ -153,6 +153,7 @@ class VoicePreferences:
         self.language: str = "en"
         self.voice: str = "en"
         self.speak: bool = True
+        self.concise_voice: bool = False
         self.barge_in_mode: str = "steer"
         self._load_persisted()
 
@@ -166,6 +167,8 @@ class VoicePreferences:
         if isinstance(saved.get("speak"), bool):
             self.speak = saved["speak"]
             self._state.set_speak_enabled(self.speak)
+        if isinstance(saved.get("concise_voice"), bool):
+            self.concise_voice = saved["concise_voice"]
         if saved.get("barge_in_mode") in _VALID_BARGE_IN_MODES:
             self.barge_in_mode = str(saved["barge_in_mode"])
         raw_engine = saved.get("tts_engine")
@@ -207,6 +210,7 @@ class VoicePreferences:
             lang = self.language
             voice = self.voice
             speak = self.speak and self._state.speak_enabled
+            concise_voice = self.concise_voice
             barge_in_mode = self.barge_in_mode
         if voice != "auto" and voice not in engine_languages(engine):
             voice = "auto"
@@ -228,6 +232,7 @@ class VoicePreferences:
                 "language": lang,
                 "voice": voice,
                 "speak": speak,
+                "concise_voice": concise_voice,
                 "barge_in_mode": barge_in_mode,
                 "whisper_model": whisper_model,
                 "tts_engine": engine,
@@ -281,6 +286,8 @@ class VoicePreferences:
             if "speak" in payload:
                 self.speak = bool(payload["speak"])
                 self._state.set_speak_enabled(self.speak)
+            if "concise_voice" in payload:
+                self.concise_voice = bool(payload["concise_voice"])
             if "barge_in_mode" in payload:
                 raw_mode = str(payload["barge_in_mode"] or "steer").strip().lower()
                 if raw_mode in _VALID_BARGE_IN_MODES:

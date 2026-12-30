@@ -38,6 +38,7 @@ from pi_web_voice.preferences import (
 from pi_web_voice.proxy import PiWebProxy
 from pi_web_voice.security import TokenAuthMiddleware
 from pi_web_voice.state import speaker_missing_engine_modules
+from pi_web_voice.voice_compress import compress_for_voice
 
 __all__ = ["SETTINGS_COOKIE_NAME", "create_pi_web_gateway"]
 
@@ -418,6 +419,31 @@ class _PiWebGateway:
 
         return _wav_response(wav_bytes, duration=duration, lang=lang, engine=engine)
 
+    async def api_tts_compress(self, request: Request) -> Response:
+        payload, err = await _read_json_object(request)
+        if err is not None:
+            return err
+        assert payload is not None
+        raw_text = str(payload.get("text") or "").strip()
+        if not raw_text:
+            return JSONResponse({"text": "", "compressed": False, "source": "empty"})
+
+        voice_choice = str(payload.get("voice") or self._prefs.voice or "en").strip().lower()
+        fallback_lang = str(payload.get("fallback_language") or "en").strip().lower()
+        session_id = str(payload.get("session_id") or "").strip() or None
+        cwd = str(payload.get("cwd") or "").strip() or None
+
+        result = await compress_for_voice(
+            raw_text,
+            voice_choice=voice_choice,
+            fallback_language=fallback_lang,
+            upstream_url=self._bridge.upstream_url,
+            http_client=self._proxy.get_client(),
+            session_id=session_id,
+            cwd=cwd,
+        )
+        return JSONResponse(result)
+
     async def api_tts_plan(self, request: Request) -> Response:
         payload, err = await _read_json_object(request)
         if err is not None:
@@ -603,6 +629,7 @@ def create_pi_web_gateway(
         Route("/wk/api/settings", gw.api_post_settings, methods=["POST"]),
         Route("/wk/api/stt/transcribe", gw.api_stt_transcribe, methods=["POST"]),
         Route("/wk/api/tts/synthesize", gw.api_tts_synthesize, methods=["POST"]),
+        Route("/wk/api/tts/compress", gw.api_tts_compress, methods=["POST"]),
         Route("/wk/api/tts/plan", gw.api_tts_plan, methods=["POST"]),
         Route("/wk/api/tts/test", gw.api_tts_test, methods=["POST"]),
         Route("/wk/api/host/browser", gw.api_host_browser, methods=["GET"]),

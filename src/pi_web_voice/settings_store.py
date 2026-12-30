@@ -25,6 +25,8 @@ VALID_SETTING_KEYS: frozenset[str] = frozenset(
         "language",
         "voice",
         "speak",
+        "concise_voice",
+        "barge_in_mode",
         "whisper_model",
         "tts_engine",
         "en_voice",
