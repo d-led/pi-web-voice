@@ -55,12 +55,14 @@ class StaticUpstreamBridge:
         self,
         upstream_url: str,
         *,
+        sandbox_label: str | None = None,
         probe_fn: Callable[[str], bool] | None = None,
     ) -> None:
         cleaned = str(upstream_url or "").strip().rstrip("/")
         if not cleaned:
             raise ValueError("upstream_url must not be empty")
         self._url = cleaned
+        self._sandbox_label = (sandbox_label or "").strip() or None
         self._probe_fn = probe_fn or _probe_http_ready
         self._status = "ready"
         self._message = f"Connected to pi-web at {self._url}."
@@ -70,11 +72,22 @@ class StaticUpstreamBridge:
     def upstream_url(self) -> str | None:
         return self._url if self._status == "ready" else None
 
+    def note_upstream_error(self, detail: str) -> None:
+        """Mark upstream as starting so the bootstrap page polls until it responds."""
+        self._status = "starting"
+        self._message = f"Waiting for pi-web at {self._url}…"
+        self._error = detail
+
     def snapshot(self) -> BridgeSnapshot:
+        if self._status != "ready" and self._probe_fn(self._url):
+            self._status = "ready"
+            self._message = f"Connected to pi-web at {self._url}."
+            self._error = None
         return BridgeSnapshot(
             mode="external",
             status=self._status,
             message=self._message,
+            sandbox=self._sandbox_label,
             upstream_url=self._url,
             error=self._error,
         )

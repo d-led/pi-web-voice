@@ -213,6 +213,62 @@ def test_cli_parser_defaults():
     args = build_parser().parse_args([])
     assert args.port == 7860
     assert args.tts_engine == "piper"
+    assert args.sandbox_label is None
+
+
+def test_static_upstream_bridge_recovers_after_upstream_error():
+    ready = False
+    bridge = StaticUpstreamBridge(
+        "http://host.docker.internal:30141",
+        sandbox_label="my-pi",
+        probe_fn=lambda _u: ready,
+    )
+    assert bridge.snapshot().status == "ready"
+    assert bridge.snapshot().sandbox == "my-pi"
+
+    bridge.note_upstream_error("connection refused")
+    assert bridge.snapshot().status == "starting"
+    assert bridge.upstream_url is None
+
+    ready = True
+    assert bridge.snapshot().status == "ready"
+    assert bridge.upstream_url == "http://host.docker.internal:30141"
+
+
+def test_remote_piper_voices_discovered_from_speech_server(tmp_path, monkeypatch):
+    import io
+    import json
+    import urllib.request
+
+    class _RemotePiperSpeaker(_StubSpeaker):
+        endpoint = "http://speech:7900"
+
+    payload = {
+        "tts": {
+            "engine": "piper",
+            "piper_voices": ["en_US-lessac-medium", "en_GB-jarvis-high"],
+            "downloaded_voices": ["en_GB-jarvis-high"],
+        }
+    }
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda url, timeout=0: io.BytesIO(json.dumps(payload).encode("utf-8")),
+    )
+    state = VoiceGatewayState(
+        voices_dir=tmp_path,
+        tts_dir=tmp_path / "tts",
+        transcriber=_StubTranscriber(),
+        speaker=_RemotePiperSpeaker(tmp_path, engine="piper"),
+    )
+    bridge = StaticUpstreamBridge("http://127.0.0.1:30141", probe_fn=lambda _u: True)
+    app = create_pi_web_gateway(state, bridge, http_client=_mock_upstream_client())
+    with TestClient(app) as client:
+        en_choices = client.get("/wk/api/settings").json()["options"]["en_voice"]["choices"]
+        by_val = {c["value"]: c["label"] for c in en_choices}
+        assert by_val["en_GB-jarvis-high"] == "en_GB-jarvis-high (downloaded)"
+        assert en_choices[0]["value"] == "en_GB-jarvis-high"
+    state.close()
 
 
 def test_remote_speaker_missing_engine_modules(tmp_path):

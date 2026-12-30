@@ -189,6 +189,9 @@ class PiWebProxy:
             )
             upstream_resp = await client.send(upstream_req, stream=True)
         except httpx.HTTPError as exc:
+            note_err = getattr(self._bridge, "note_upstream_error", None)
+            if callable(note_err):
+                note_err(str(exc))
             if is_browser_doc:
                 return HTMLResponse(
                     render_bootstrap_html(title=self._bootstrap_title), status_code=200

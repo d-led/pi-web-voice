@@ -42,6 +42,22 @@ uvx --from git+https://github.com/zubtsov/pi-web-voice pi-web-voice --pi-web-url
 pi-web-voice --sandbox my-pi --speech-server-url http://127.0.0.1:7900
 ```
 
+### With Docker containers (no host Python/`uv` required)
+
+```bash
+docker network create pi-voice
+docker run -d --name local-speech-server --network pi-voice --gpus all \
+  -p 127.0.0.1:7900:7900 -v local-speech-data:/data \
+  ghcr.io/zubtsov/local-speech-server:latest --stt-model tinyasr --tts-engine piper
+
+docker run --rm --name pi-web-voice --network pi-voice \
+  --add-host=host.docker.internal:host-gateway \
+  -p 127.0.0.1:7860:7860 -v pi-web-voice-data:/data \
+  ghcr.io/zubtsov/pi-web-voice:latest \
+  --pi-web-url http://host.docker.internal:30141 \
+  --speech-server-url http://local-speech-server:7900
+```
+
 Open `http://127.0.0.1:7860` in Chrome/Edge and allow microphone access.
 
 ## Development

@@ -83,14 +83,27 @@ def build_parser() -> argparse.ArgumentParser:
         default=parse_engine_id(os.environ.get("LOCAL_SPEECH_TTS_ENGINE", "piper")),
     )
     parser.add_argument("--voices-dir", type=Path, default=None)
-    parser.add_argument("--settings-file", type=Path, default=None)
+    parser.add_argument(
+        "--settings-file",
+        type=Path,
+        default=Path(env_settings)
+        if (env_settings := os.environ.get("PI_WEB_VOICE_SETTINGS_FILE", "").strip())
+        else None,
+    )
     parser.add_argument(
         "--system-prompt-file",
         type=Path,
-        default=None,
+        default=Path(env_prompt)
+        if (env_prompt := os.environ.get("PI_WEB_VOICE_SYSTEM_PROMPT_FILE", "").strip())
+        else None,
         help="Optional text file synced into ~/.pi/agent/APPEND_SYSTEM.md in --sandbox mode",
     )
-    parser.add_argument("--title", default="Pi Web Voice")
+    parser.add_argument(
+        "--sandbox-label",
+        default=os.environ.get("PI_WEB_SANDBOX_LABEL") or None,
+        help="Optional sandbox name displayed in the UI when using --pi-web-url",
+    )
+    parser.add_argument("--title", default=os.environ.get("PI_WEB_VOICE_TITLE", "Pi Web Voice"))
     return parser
 
 
@@ -137,7 +150,10 @@ def main(argv: list[str] | None = None) -> None:
         bridge.start_async()
     else:
         upstream_url = args.pi_web_url or "http://127.0.0.1:30141"
-        bridge = StaticUpstreamBridge(upstream_url)
+        bridge = StaticUpstreamBridge(
+            upstream_url,
+            sandbox_label=args.sandbox_label or args.sandbox,
+        )
 
     app = create_pi_web_gateway(state, bridge, auth_token=args.auth_token)
 
