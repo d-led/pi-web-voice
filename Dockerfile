@@ -5,13 +5,16 @@ COPY --from=ghcr.io/astral-sh/uv:0.10 /uv /usr/local/bin/uv
 
 WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
-COPY src ./src
 
-# Install dependencies (zero voice models are baked into the image).
+# Install dependencies in a cacheable layer (zero voice models are baked into the image).
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
-    && uv sync --frozen --no-dev \
+    && uv sync --frozen --no-dev --no-install-project \
     && apt-get purge -y --auto-remove git \
-    && rm -rf /var/lib/apt/lists/* /root/.cache/uv \
+    && rm -rf /var/lib/apt/lists/* /root/.cache/uv
+
+COPY src ./src
+RUN uv sync --frozen --no-dev \
+    && rm -rf /root/.cache/uv \
     && mkdir -p /data
 
 ENV PATH="/app/.venv/bin:${PATH}" \

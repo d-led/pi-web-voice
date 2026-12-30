@@ -81,16 +81,20 @@ def set_settings_cookie(response: Response, values: dict[str, Any]) -> None:
 
 
 def _fetch_remote_tts_metadata(speaker: Any) -> tuple[list[str], set[str] | None]:
-    """Query remote speech server ``/readyz`` for Piper voice catalogue & downloaded stems."""
-    endpoint = getattr(speaker, "endpoint", None)
-    if not isinstance(endpoint, str) or not endpoint.strip():
-        return [], None
-    try:
-        with urllib.request.urlopen(f"{endpoint.rstrip('/')}/readyz", timeout=2.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        return [], None
-    tts = data.get("tts") if isinstance(data, dict) else None
+    """Query remote speech server ``/readyz`` (reusing HttpSpeaker's TTL cache when present)."""
+    fetcher = getattr(speaker, "_fetch_readyz_tts", None)
+    if callable(fetcher):
+        tts = fetcher()
+    else:
+        endpoint = getattr(speaker, "endpoint", None)
+        if not isinstance(endpoint, str) or not endpoint.strip():
+            return [], None
+        try:
+            with urllib.request.urlopen(f"{endpoint.rstrip('/')}/readyz", timeout=2.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            tts = data.get("tts") if isinstance(data, dict) else None
+        except Exception:
+            return [], None
     if not isinstance(tts, dict):
         return [], None
     piper_voices = [str(v) for v in (tts.get("piper_voices") or []) if isinstance(v, str) and v]
@@ -112,32 +116,31 @@ def _merge_remote_piper_spec(
     """Overlay remote speech-server Piper voices and downloaded status onto a dropdown spec."""
     if not remote_voices and remote_downloaded is None:
         return spec
-    seen: set[str] = set()
-    stems: list[str] = []
-    for _lbl, val in spec["choices"]:
-        if val and val.lower() not in seen:
-            seen.add(val.lower())
-            stems.append(val)
-    for stem in remote_voices:
-        if voice_language(stem) == lang and stem.lower() not in seen:
-            seen.add(stem.lower())
-            stems.append(stem)
+    stems = list(
+        dict.fromkeys(
+            [val for _lbl, val in spec["choices"] if val]
+            + [v for v in remote_voices if voice_language(v) == lang]
+        )
+    )
     if remote_downloaded is None:
-        merged_choices = list(spec["choices"])
-        existing_vals = {v.lower() for _l, v in merged_choices}
-        for stem in stems:
-            if stem.lower() not in existing_vals:
-                merged_choices.append((f"{stem} (downloads on first use)", stem))
-        return {**spec, "choices": merged_choices}
-    # Put downloaded voices first, preserving relative order.
-    ordered = [s for s in stems if s.lower() in remote_downloaded] + [
-        s for s in stems if s.lower() not in remote_downloaded
-    ]
-    choices = [
-        (f"{s} ({'downloaded' if s.lower() in remote_downloaded else 'downloads on first use'})", s)
-        for s in ordered
-    ]
-    return {**spec, "choices": choices}
+        existing = {v.lower(): lbl for lbl, v in spec["choices"]}
+        return {
+            **spec,
+            "choices": [
+                (existing.get(s.lower(), f"{s} (downloads on first use)"), s) for s in stems
+            ],
+        }
+    ordered = sorted(stems, key=lambda s: s.lower() not in remote_downloaded)
+    return {
+        **spec,
+        "choices": [
+            (
+                f"{s} ({'downloaded' if s.lower() in remote_downloaded else 'downloads on first use'})",
+                s,
+            )
+            for s in ordered
+        ],
+    }
 
 
 class VoicePreferences:

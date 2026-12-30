@@ -938,6 +938,13 @@
     setStatus("Stopped");
   }
 
+  function clickOrEnter(textarea, btn, { altKey = false, status = "" } = {}) {
+    if (btn) btn.click();
+    else dispatchComposerEnter(textarea, { altKey });
+    if (status) setStatus(status);
+    return true;
+  }
+
   async function submitPromptToPiWeb(promptText, { bargeInMode = state.bargeInMode } = {}) {
     const text = String(promptText || "").trim();
     if (!text) return false;
@@ -947,14 +954,11 @@
 
     if (textarea) {
       textarea.focus();
-      const merged = mergeComposerText(textarea.value, text);
-      setReactTextareaValue(textarea, merged);
+      setReactTextareaValue(textarea, mergeComposerText(textarea.value, text));
       await new Promise((r) => setTimeout(r, 40));
 
       let { sendBtn, steerBtn, followUpBtn } = findComposerButtons(textarea);
-      const streamingNow = state.isStreaming || Boolean(steerBtn || followUpBtn);
-
-      if (streamingNow) {
+      if (state.isStreaming || steerBtn || followUpBtn) {
         if (mode === "abort") {
           await abortActiveReply();
           for (let i = 0; i < 16; i++) {
@@ -962,63 +966,33 @@
             ({ sendBtn } = findComposerButtons(textarea));
             if (sendBtn && !state.isStreaming) break;
           }
-          if (sendBtn) {
-            sendBtn.click();
-            return true;
-          }
-          dispatchComposerEnter(textarea);
-          return true;
+          return clickOrEnter(textarea, sendBtn, { status: "Sent to Pi" });
         }
 
         state.suppressTtsUntilNextMessage = true;
         if (mode === "followup") {
-          if (followUpBtn) {
-            followUpBtn.click();
-            setStatus("Queued follow-up");
-            return true;
-          }
-          dispatchComposerEnter(textarea, { altKey: true });
-          setStatus("Queued follow-up");
-          return true;
+          return clickOrEnter(textarea, followUpBtn, { altKey: true, status: "Queued follow-up" });
         }
-
-        if (steerBtn) {
-          steerBtn.click();
-          setStatus("Steered Pi");
-          return true;
-        }
-        dispatchComposerEnter(textarea);
-        setStatus("Steered Pi");
-        return true;
+        return clickOrEnter(textarea, steerBtn, { status: "Steered Pi" });
       }
-
-      if (sendBtn) {
-        sendBtn.click();
-        return true;
-      }
-      dispatchComposerEnter(textarea);
-      return true;
+      return clickOrEnter(textarea, sendBtn);
     }
 
     if (state.activeSessionId) {
-      if (state.isStreaming) {
-        if (mode === "abort") {
-          await abortActiveReply();
-        } else {
-          state.suppressTtsUntilNextMessage = true;
-          const streamingBehavior = mode === "followup" ? "followUp" : "steer";
-          const { ok } = await apiJson(
-            `/api/agent/${encodeURIComponent(state.activeSessionId)}`,
-            { method: "POST", body: { type: "prompt", message: text, streamingBehavior } }
-          );
-          if (ok) setStatus(mode === "followup" ? "Queued follow-up" : "Steered Pi");
-          return ok;
-        }
+      if (state.isStreaming && mode === "abort") {
+        await abortActiveReply();
       }
+      const streamingBehavior =
+        state.isStreaming && mode !== "abort" ? (mode === "followup" ? "followUp" : "steer") : null;
+      if (streamingBehavior) state.suppressTtsUntilNextMessage = true;
+      const body = streamingBehavior
+        ? { type: "prompt", message: text, streamingBehavior }
+        : { type: "prompt", message: text };
       const { ok } = await apiJson(
         `/api/agent/${encodeURIComponent(state.activeSessionId)}`,
-        { method: "POST", body: { type: "prompt", message: text } }
+        { method: "POST", body }
       );
+      if (ok && streamingBehavior) setStatus(mode === "followup" ? "Queued follow-up" : "Steered Pi");
       return ok;
     }
     return false;
