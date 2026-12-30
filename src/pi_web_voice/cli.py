@@ -68,8 +68,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--stt-model",
-        default=os.environ.get("LOCAL_SPEECH_STT_MODEL", "small"),
-        help="In-process STT model name when --speech-server-url is not set",
+        default=os.environ.get("LOCAL_SPEECH_STT_MODEL", "tinyasr"),
+        help="STT model name (default: tinyasr; forwarded to --speech-server-url when set)",
     )
     parser.add_argument(
         "--stt-device",

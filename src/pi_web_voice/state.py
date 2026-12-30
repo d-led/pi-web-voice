@@ -73,7 +73,7 @@ class VoiceGatewayState:
     def __init__(
         self,
         *,
-        stt_model: str = "small",
+        stt_model: str = "tinyasr",
         stt_device: str = "auto",
         stt_compute_type: str | None = None,
         tts_engine: str = "piper",

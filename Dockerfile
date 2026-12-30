@@ -21,6 +21,7 @@ ENV PATH="/app/.venv/bin:${PATH}" \
     PI_WEB_VOICE_HOST="0.0.0.0" \
     PI_WEB_VOICE_PORT="7860" \
     PI_WEB_VOICE_ALLOW_REMOTE="1" \
+    LOCAL_SPEECH_STT_MODEL="tinyasr" \
     PI_WEB_VOICE_SETTINGS_FILE="/data/settings.json" \
     PI_WEB_VOICE_SYSTEM_PROMPT_FILE="/data/system-prompt.txt" \
     PYTHONUNBUFFERED="1"

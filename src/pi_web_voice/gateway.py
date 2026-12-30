@@ -157,7 +157,7 @@ class _PiWebGateway:
                 "bridge": bridge_snap,
                 "settings": self._prefs.snapshot(),
                 "stt": {
-                    "model": getattr(self._state.transcriber, "model_name", "small"),
+                    "model": getattr(self._state.transcriber, "model_name", "tinyasr"),
                     "loading": bool(getattr(self._state.transcriber, "is_loading", False)),
                     "loaded": bool(getattr(self._state.transcriber, "is_loaded", False)),
                     "device": getattr(self._state.transcriber, "effective_device", None),

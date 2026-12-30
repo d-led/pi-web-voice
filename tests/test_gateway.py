@@ -207,13 +207,20 @@ def test_gateway_token_auth(tmp_path):
     state.close()
 
 
-def test_cli_parser_defaults():
+def test_cli_parser_defaults(tmp_path):
     from pi_web_voice.cli import build_parser
 
     args = build_parser().parse_args([])
     assert args.port == 7860
+    assert args.stt_model == "tinyasr"
     assert args.tts_engine == "piper"
     assert args.sandbox_label is None
+
+    state = VoiceGatewayState(voices_dir=tmp_path, tts_dir=tmp_path / "tts")
+    try:
+        assert state.transcriber.model_name == "tinyasr"
+    finally:
+        state.close()
 
 
 def test_static_upstream_bridge_recovers_after_upstream_error():
