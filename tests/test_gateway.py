@@ -249,13 +249,10 @@ def test_remote_piper_voices_discovered_from_speech_server(tmp_path, monkeypatch
     import json
     import urllib.request
 
-    class _RemotePiperSpeaker(_StubSpeaker):
-        endpoint = "http://speech:7900"
-
     payload = {
         "tts": {
             "engine": "piper",
-            "piper_voices": ["en_US-lessac-medium", "en_GB-jarvis-high"],
+            "piper_voices": ["en_GB-jarvis-high", "en_US-lessac-medium"],
             "downloaded_voices": ["en_GB-jarvis-high"],
         }
     }
@@ -267,13 +264,17 @@ def test_remote_piper_voices_discovered_from_speech_server(tmp_path, monkeypatch
     state = VoiceGatewayState(
         voices_dir=tmp_path,
         tts_dir=tmp_path / "tts",
-        transcriber=_StubTranscriber(),
-        speaker=_RemotePiperSpeaker(tmp_path, engine="piper"),
+        speech_server_url="http://speech:7900",
     )
     bridge = StaticUpstreamBridge("http://127.0.0.1:30141", probe_fn=lambda _u: True)
     app = create_pi_web_gateway(state, bridge, http_client=_mock_upstream_client())
     with TestClient(app) as client:
-        en_choices = client.get("/wk/api/settings").json()["options"]["en_voice"]["choices"]
+        settings = client.get("/wk/api/settings").json()
+        assert settings["values"]["whisper_model"] == "tinyasr"
+        assert settings["values"]["language"] == "en"
+        assert settings["values"]["voice"] == "en"
+        assert settings["values"]["en_voice"] == "en_GB-jarvis-high"
+        en_choices = settings["options"]["en_voice"]["choices"]
         by_val = {c["value"]: c["label"] for c in en_choices}
         assert by_val["en_GB-jarvis-high"] == "en_GB-jarvis-high (downloaded)"
         assert en_choices[0]["value"] == "en_GB-jarvis-high"
