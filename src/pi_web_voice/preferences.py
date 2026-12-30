@@ -35,6 +35,13 @@ LANGUAGE_OPTIONS: tuple[tuple[str, str], ...] = (
     ("Русский", "ru"),
 )
 
+BARGE_IN_MODE_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("Steer gracefully (finish current tool, stop speaking)", "steer"),
+    ("Queue follow-up (after reply finishes, stop speaking)", "followup"),
+    ("Interrupt & stop current command", "abort"),
+)
+_VALID_BARGE_IN_MODES = frozenset(val for _lbl, val in BARGE_IN_MODE_OPTIONS)
+
 VOICE_TEST_SAMPLES: dict[str, str] = {
     "en": "Hello! Your local English voice is ready.",
     "de": "Hallo! Deine lokale deutsche Stimme ist bereit.",
@@ -81,6 +88,7 @@ class VoicePreferences:
         self.language: str = "auto"
         self.voice: str = "auto"
         self.speak: bool = True
+        self.barge_in_mode: str = "steer"
         self._load_persisted()
 
     def _load_persisted(self) -> None:
@@ -93,6 +101,8 @@ class VoicePreferences:
         if isinstance(saved.get("speak"), bool):
             self.speak = saved["speak"]
             self._state.set_speak_enabled(self.speak)
+        if saved.get("barge_in_mode") in _VALID_BARGE_IN_MODES:
+            self.barge_in_mode = str(saved["barge_in_mode"])
         raw_engine = saved.get("tts_engine")
         if isinstance(raw_engine, str):
             try:
@@ -127,6 +137,7 @@ class VoicePreferences:
             lang = self.language
             voice = self.voice
             speak = self.speak and self._state.speak_enabled
+            barge_in_mode = self.barge_in_mode
         if voice != "auto" and voice not in engine_languages(engine):
             voice = "auto"
 
@@ -147,6 +158,7 @@ class VoicePreferences:
                 "language": lang,
                 "voice": voice,
                 "speak": speak,
+                "barge_in_mode": barge_in_mode,
                 "whisper_model": whisper_model,
                 "tts_engine": engine,
                 "en_voice": en_spec["value"],
@@ -156,6 +168,7 @@ class VoicePreferences:
             "options": {
                 "language": _choices(LANGUAGE_OPTIONS),
                 "voice": _choices(spoken_language_options(engine)),
+                "barge_in_mode": _choices(BARGE_IN_MODE_OPTIONS),
                 "whisper_model": _choices(whisper_model_options(whisper_model)),
                 "tts_engine": _choices(tts_engine_options()),
                 "en_voice": _voice_option(en_spec),
@@ -198,6 +211,10 @@ class VoicePreferences:
             if "speak" in payload:
                 self.speak = bool(payload["speak"])
                 self._state.set_speak_enabled(self.speak)
+            if "barge_in_mode" in payload:
+                raw_mode = str(payload["barge_in_mode"] or "steer").strip().lower()
+                if raw_mode in _VALID_BARGE_IN_MODES:
+                    self.barge_in_mode = raw_mode
 
         if "whisper_model" in payload and isinstance(payload["whisper_model"], str):
             notes.append(self._state.set_whisper_model(payload["whisper_model"], preload=preload))

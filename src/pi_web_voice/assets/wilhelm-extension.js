@@ -584,6 +584,8 @@
     recording: false,
     recordingUsesPreRoll: false,
     speakEnabled: true,
+    bargeInMode: "steer",
+    suppressTtsUntilNextMessage: false,
     voiceChoice: "auto",
     languageChoice: "auto",
     engineLanguages: ["en", "de", "ru"],
@@ -632,11 +634,13 @@
     switch (payload.type) {
       case "connected":
         state.isStreaming = Boolean(payload.isStreaming);
+        if (!state.isStreaming) state.suppressTtsUntilNextMessage = false;
         updateDockButtons();
         return;
       case "session_replaced":
         if (payload.newSessionId) {
           state.activeSessionId = payload.newSessionId;
+          state.suppressTtsUntilNextMessage = false;
           ttsQueue.clear();
           vad.onSessionChanged();
         }
@@ -644,6 +648,7 @@
       case "message_start":
         if (payload.message?.role === "assistant") {
           state.isStreaming = true;
+          state.suppressTtsUntilNextMessage = false;
           state.currentAssistantBuffer = "";
           state.splitter.reset();
           updateDockButtons();
@@ -654,8 +659,10 @@
         if (ev?.type === "text_delta" && typeof ev.delta === "string" && ev.delta) {
           state.isStreaming = true;
           state.currentAssistantBuffer += ev.delta;
-          for (const s of state.splitter.feed(ev.delta)) {
-            ttsQueue.enqueue(s, state.fallbackLang);
+          if (!state.suppressTtsUntilNextMessage) {
+            for (const s of state.splitter.feed(ev.delta)) {
+              ttsQueue.enqueue(s, state.fallbackLang);
+            }
           }
         }
         return;
@@ -663,7 +670,11 @@
       case "message_end": {
         const msg = payload.message;
         if (msg?.role === "assistant") {
-          for (const tail of state.splitter.flush()) ttsQueue.enqueue(tail, state.fallbackLang);
+          if (!state.suppressTtsUntilNextMessage) {
+            for (const tail of state.splitter.flush()) ttsQueue.enqueue(tail, state.fallbackLang);
+          } else {
+            state.splitter.reset();
+          }
           if (state.currentAssistantBuffer.trim()) {
             state.lastAssistantText = state.currentAssistantBuffer.trim();
           } else if (Array.isArray(msg.content)) {
@@ -681,7 +692,12 @@
       case "prompt_done":
       case "agent_end":
         state.isStreaming = false;
-        for (const tail of state.splitter.flush()) ttsQueue.enqueue(tail, state.fallbackLang);
+        if (!state.suppressTtsUntilNextMessage && !payload.aborted) {
+          for (const tail of state.splitter.flush()) ttsQueue.enqueue(tail, state.fallbackLang);
+        } else {
+          state.splitter.reset();
+        }
+        state.suppressTtsUntilNextMessage = false;
         if (payload.aborted) ttsQueue.clear();
         updateDockButtons();
         return;
@@ -743,10 +759,14 @@
             if (typeof parsed.cwd === "string" && parsed.cwd) state.activeSessionCwd = parsed.cwd;
             if (parsed.type === "abort") {
               ttsQueue.clear();
+              state.suppressTtsUntilNextMessage = false;
               state.isStreaming = false;
               updateDockButtons();
-            } else if (parsed.type === "prompt" || parsed.type === "steer") {
+            } else if (parsed.type === "prompt" || parsed.type === "steer" || parsed.type === "follow_up") {
               ttsQueue.clear();
+              if (state.isStreaming || parsed.streamingBehavior || parsed.type !== "prompt") {
+                state.suppressTtsUntilNextMessage = true;
+              }
             }
           }
         }
@@ -779,6 +799,70 @@
     else textarea.value = value;
     textarea.dispatchEvent(new Event("input", { bubbles: true }));
     textarea.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  function mergeComposerText(existingValue, dictatedText) {
+    const existing = String(existingValue || "");
+    const dictated = String(dictatedText || "").trim();
+    if (!dictated) return existing;
+    if (!existing.trim()) return dictated;
+    return /\s$/.test(existing) ? existing + dictated : `${existing} ${dictated}`;
+  }
+
+  const SEND_LABEL_RE = /send|отправ|senden|傳送|发送|إرسال|전송|送信/i;
+  const STEER_LABEL_RE = /steer|вклинить|引導|引导|توجيه|끼워넣기/i;
+  const FOLLOWUP_LABEL_RE = /follow[- ]?up|в\s*очередь|後續|后续|متابعة|대기열/i;
+  const STOP_LABEL_RE = /\bstop\b|стоп|停止|إيقاف|중지/i;
+
+  function findComposerButtons(textarea) {
+    const container =
+      textarea.closest(".chat-composer-row") ||
+      textarea.parentElement?.parentElement ||
+      textarea.parentElement;
+    if (!container) return { sendBtn: null, steerBtn: null, followUpBtn: null };
+
+    const buttons = [...container.querySelectorAll("button:not([disabled])")].filter(
+      (btn) => !btn.closest("#wk-voice-dock") && !btn.closest("#wk-host-drawer")
+    );
+    const labelOf = (btn) =>
+      `${btn.getAttribute("aria-label") || ""} ${btn.getAttribute("title") || ""} ${btn.textContent || ""}`.trim();
+
+    let followUpBtn =
+      buttons.find((btn) => (btn.getAttribute("aria-keyshortcuts") || "").includes("Alt+Enter")) ||
+      buttons.find((btn) => FOLLOWUP_LABEL_RE.test(labelOf(btn))) ||
+      null;
+
+    let steerBtn =
+      buttons.find(
+        (btn) => btn !== followUpBtn && Boolean(btn.querySelector(".chat-composer-run-label"))
+      ) ||
+      buttons.find((btn) => btn !== followUpBtn && STEER_LABEL_RE.test(labelOf(btn))) ||
+      null;
+
+    let sendBtn =
+      buttons.find((btn) => {
+        if (btn === steerBtn || btn === followUpBtn) return false;
+        const lbl = labelOf(btn);
+        return SEND_LABEL_RE.test(lbl) && !STOP_LABEL_RE.test(lbl);
+      }) ||
+      textarea.closest("form")?.querySelector('button[type="submit"]:not([disabled])') ||
+      null;
+
+    return { sendBtn, steerBtn, followUpBtn };
+  }
+
+  function dispatchComposerEnter(textarea, { altKey = false } = {}) {
+    textarea.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Enter",
+        code: "Enter",
+        keyCode: 13,
+        which: 13,
+        altKey,
+        bubbles: true,
+        cancelable: true,
+      })
+    );
   }
 
   async function resolveActiveCwd() {
@@ -854,51 +938,83 @@
     setStatus("Stopped");
   }
 
-  async function submitPromptToPiWeb(promptText, { steerIfStreaming = true } = {}) {
+  async function submitPromptToPiWeb(promptText, { bargeInMode = state.bargeInMode } = {}) {
     const text = String(promptText || "").trim();
     if (!text) return false;
 
-    if (steerIfStreaming && state.isStreaming && state.activeSessionId) {
-      try {
-        const { ok, data } = await apiJson(
-          `/api/agent/${encodeURIComponent(state.activeSessionId)}`,
-          { method: "POST", body: { type: "steer", message: text } }
-        );
-        if (ok && data?.data?.disposition !== "handled") {
+    const mode = bargeInMode === "followup" || bargeInMode === "abort" ? bargeInMode : "steer";
+    const textarea = findComposerTextarea();
+
+    if (textarea) {
+      textarea.focus();
+      const merged = mergeComposerText(textarea.value, text);
+      setReactTextareaValue(textarea, merged);
+      await new Promise((r) => setTimeout(r, 40));
+
+      let { sendBtn, steerBtn, followUpBtn } = findComposerButtons(textarea);
+      const streamingNow = state.isStreaming || Boolean(steerBtn || followUpBtn);
+
+      if (streamingNow) {
+        if (mode === "abort") {
+          await abortActiveReply();
+          for (let i = 0; i < 16; i++) {
+            await new Promise((r) => setTimeout(r, 50));
+            ({ sendBtn } = findComposerButtons(textarea));
+            if (sendBtn && !state.isStreaming) break;
+          }
+          if (sendBtn) {
+            sendBtn.click();
+            return true;
+          }
+          dispatchComposerEnter(textarea);
+          return true;
+        }
+
+        state.suppressTtsUntilNextMessage = true;
+        if (mode === "followup") {
+          if (followUpBtn) {
+            followUpBtn.click();
+            setStatus("Queued follow-up");
+            return true;
+          }
+          dispatchComposerEnter(textarea, { altKey: true });
+          setStatus("Queued follow-up");
+          return true;
+        }
+
+        if (steerBtn) {
+          steerBtn.click();
           setStatus("Steered Pi");
           return true;
         }
-      } catch (e) {}
-    }
+        dispatchComposerEnter(textarea);
+        setStatus("Steered Pi");
+        return true;
+      }
 
-    const textarea = findComposerTextarea();
-    if (textarea) {
-      textarea.focus();
-      setReactTextareaValue(textarea, text);
-      await new Promise((r) => setTimeout(r, 40));
-      const row = textarea.closest(".chat-composer-row") || textarea.parentElement?.parentElement;
-      const sendBtn =
-        row?.querySelector("button[aria-label]:not([disabled]):last-of-type") ||
-        textarea.closest("form")?.querySelector('button[type="submit"]:not([disabled])');
-      const sendLabel = sendBtn?.getAttribute("aria-label") || sendBtn?.getAttribute("title") || "";
-      if (sendBtn && /send|отправ|senden|发送|送信/i.test(sendLabel)) {
+      if (sendBtn) {
         sendBtn.click();
         return true;
       }
-      textarea.dispatchEvent(
-        new KeyboardEvent("keydown", {
-          key: "Enter",
-          code: "Enter",
-          keyCode: 13,
-          which: 13,
-          bubbles: true,
-          cancelable: true,
-        })
-      );
+      dispatchComposerEnter(textarea);
       return true;
     }
 
     if (state.activeSessionId) {
+      if (state.isStreaming) {
+        if (mode === "abort") {
+          await abortActiveReply();
+        } else {
+          state.suppressTtsUntilNextMessage = true;
+          const streamingBehavior = mode === "followup" ? "followUp" : "steer";
+          const { ok } = await apiJson(
+            `/api/agent/${encodeURIComponent(state.activeSessionId)}`,
+            { method: "POST", body: { type: "prompt", message: text, streamingBehavior } }
+          );
+          if (ok) setStatus(mode === "followup" ? "Queued follow-up" : "Steered Pi");
+          return ok;
+        }
+      }
       const { ok } = await apiJson(
         `/api/agent/${encodeURIComponent(state.activeSessionId)}`,
         { method: "POST", body: { type: "prompt", message: text } }
@@ -1075,6 +1191,7 @@
     }
 
     ttsQueue.clear();
+    if (state.isStreaming) state.suppressTtsUntilNextMessage = true;
     if (data.tts_lang) state.fallbackLang = data.tts_lang;
 
     if (data.new_session) {
@@ -1084,9 +1201,12 @@
       return;
     }
 
-    const ok = await submitPromptToPiWeb(data.prompt_text || data.text, { steerIfStreaming: true });
+    const ok = await submitPromptToPiWeb(data.prompt_text || data.text, {
+      bargeInMode: state.bargeInMode,
+    });
     if (data.notes?.length) setStatus(data.notes[0]);
-    else setStatus(ok ? "Sent to Pi" : "Could not locate composer");
+    else if (!ok) setStatus("Could not locate composer");
+    else if (!state.isStreaming) setStatus("Sent to Pi");
   }
 
   async function toggleContinuous() {
@@ -1154,6 +1274,7 @@
     state.languageChoice = vals.language || "auto";
     state.voiceChoice = vals.voice || "auto";
     state.speakEnabled = vals.speak !== false;
+    state.bargeInMode = vals.barge_in_mode || "steer";
     state.engineLanguages = Array.isArray(settingsPayload.engine_languages)
       ? settingsPayload.engine_languages
       : ["en", "de", "ru"];
@@ -1162,6 +1283,7 @@
 
     populateSelect(drawerEls.langSel, opts.language, vals.language);
     populateSelect(drawerEls.voiceSel, opts.voice, vals.voice);
+    populateSelect(drawerEls.bargeInSel, opts.barge_in_mode, state.bargeInMode);
     populateSelect(drawerEls.whisperSel, opts.whisper_model, vals.whisper_model);
     populateSelect(drawerEls.ttsEngineSel, opts.tts_engine, vals.tts_engine);
     drawerEls.speakCb.checked = state.speakEnabled;
@@ -1205,9 +1327,9 @@
     }
 
     if (drawerEls.voicesDirNote && settingsPayload.voices_dir) {
-      drawerEls.voicesDirNote.innerHTML =
-        `Extra Piper voices: <code>local-speech-download-voices --voices-dir "${escapeHtml(settingsPayload.voices_dir)}"</code>` +
-        ` — restart after adding voices.`;
+      drawerEls.voicesDirNote.innerHTML = settingsPayload.remote_speech_server
+        ? `Piper voices (including <code>en_GB-jarvis-high</code>) download automatically on first use into <code>${escapeHtml(settingsPayload.voices_dir)}</code>.`
+        : `Extra Piper voices: <code>local-speech-download-voices --voices-dir "${escapeHtml(settingsPayload.voices_dir)}"</code> — restart after adding voices.`;
     }
   }
 
@@ -1488,6 +1610,10 @@
             <select id="wk-set-voice"></select>
           </div>
           <div class="wk-field">
+            <label for="wk-set-barge-in">While Pi is running (voice barge-in)</label>
+            <select id="wk-set-barge-in"></select>
+          </div>
+          <div class="wk-field">
             <label for="wk-set-whisper">Speech-to-text model (local)</label>
             <select id="wk-set-whisper"></select>
           </div>
@@ -1589,6 +1715,7 @@
       voicesDirNote: drawer.querySelector("#wk-voices-dir-note"),
       langSel: drawer.querySelector("#wk-set-lang"),
       voiceSel: drawer.querySelector("#wk-set-voice"),
+      bargeInSel: drawer.querySelector("#wk-set-barge-in"),
       speakCb: drawer.querySelector("#wk-set-speak"),
       whisperSel: drawer.querySelector("#wk-set-whisper"),
       ttsEngineSel: drawer.querySelector("#wk-set-tts-engine"),
@@ -1663,6 +1790,7 @@
     for (const [sel, key] of [
       [drawerEls.langSel, "language"],
       [drawerEls.voiceSel, "voice"],
+      [drawerEls.bargeInSel, "barge_in_mode"],
       [drawerEls.whisperSel, "whisper_model"],
       [drawerEls.ttsEngineSel, "tts_engine"],
       [drawerEls.enVoiceSel, "en_voice"],
@@ -1840,6 +1968,11 @@
       toggleContinuous,
       replayLastAssistantReply,
       refreshHostStatus,
+      mergeComposerText,
+      findComposerButtons,
+      submitPromptToPiWeb,
+      handleAgentEvent,
+      state,
       ttsQueue,
       SentenceSplitter,
       ContinuousVad,

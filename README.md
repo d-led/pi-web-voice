@@ -8,8 +8,9 @@ All microphone audio, speech recognition, and speech synthesis stay strictly on 
 
 - **Voice Dock overlay** injected automatically into `@agegr/pi-web` HTML responses (no fork of `pi-web` needed):
   - Push-to-talk / Cancel, Continuous VAD hands-free mode, keyboard shortcuts
+  - Appends dictated speech into the Pi Web chat composer so already-written draft text and attachments are preserved
   - Streaming sentence-by-sentence local TTS playback with prefetched audio queue
-  - Instant barge-in mute & steering while Pi is thinking or speaking
+  - Instant speech mute & graceful steering by default while Pi is busy (stops speaking immediately without aborting the running command; configurable to Follow-up or Interrupt in Host settings)
   - Replay last assistant reply
   - Voice command for new sessions (`"new session"`, `"neue Session"` / `"neue Sitzung"`, `"новая сессия"` / `"новую сессию"`)
 - **Zero-buffer SSE reverse proxy** preserving upstream cookies, CSRF `Origin`/`Host`/`Referer` alignment, and redirect rewriting.

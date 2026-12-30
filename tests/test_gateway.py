@@ -137,9 +137,20 @@ def test_gateway_proxy_and_voice_endpoints(tmp_path):
         # Status & settings persistence
         status = client.get("/wk/api/status").json()
         assert status["bridge"]["status"] == "ready"
-        upd = client.post("/wk/api/settings", json={"language": "de", "speak": True})
+        assert status["settings"]["values"]["barge_in_mode"] == "steer"
+        barge_opts = [o["value"] for o in status["settings"]["options"]["barge_in_mode"]]
+        assert barge_opts == ["steer", "followup", "abort"]
+        upd = client.post(
+            "/wk/api/settings",
+            json={"language": "de", "speak": True, "barge_in_mode": "followup"},
+        )
         assert upd.status_code == 200
         assert upd.json()["settings"]["values"]["language"] == "de"
+        assert upd.json()["settings"]["values"]["barge_in_mode"] == "followup"
+        # Invalid barge_in_mode is ignored without clobbering current value.
+        bad = client.post("/wk/api/settings", json={"barge_in_mode": "invalid"})
+        assert bad.status_code == 200
+        assert bad.json()["settings"]["values"]["barge_in_mode"] == "followup"
 
         # STT parses "new session" voice command
         stt = client.post(
