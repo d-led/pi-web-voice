@@ -58,6 +58,7 @@ class FakeEl {
   }
   appendChild(child) {
     child.parentElement = this;
+    child.isConnected = true;
     this.children.push(child);
     return child;
   }
@@ -106,6 +107,8 @@ class FakeEl {
           if (ch.tagName === "TEXTAREA" && ch.classList.contains("chat-input-textarea")) out.push(ch);
         } else if (sel === "textarea") {
           if (ch.tagName === "TEXTAREA") out.push(ch);
+        } else if (sel === ".chat-composer-row") {
+          if (ch.classList.contains("chat-composer-row")) out.push(ch);
         } else if (sel.startsWith("#")) {
           if (ch.id === sel.slice(1)) out.push(ch);
         }
@@ -131,6 +134,12 @@ let composerAttachments = ["screenshot.png"];
 let submissions = [];
 
 function makeComposerMode(mode) {
+  for (const ch of row.children) {
+    if (ch !== textarea) {
+      ch.parentElement = null;
+      ch.isConnected = false;
+    }
+  }
   row.children = [textarea];
   if (mode === "idle") {
     const sendBtn = new FakeEl("button", { "aria-label": "Send", title: "Send", textContent: "Send" });
@@ -211,9 +220,9 @@ const sandbox = {
     activeElement: null,
     createElement: (tag) => {
       const el = new FakeEl(tag);
-      // Allow dock/drawer querySelector lookups to find dummy elements safely.
-      el.querySelector = () => new FakeEl("button");
-      el.querySelectorAll = () => [];
+      // Allow dock/drawer querySelector lookups to find real children first, then dummy elements safely.
+      el.querySelector = (sel) => FakeEl.prototype.querySelector.call(el, sel) || new FakeEl("button");
+      el.querySelectorAll = (sel) => FakeEl.prototype.querySelectorAll.call(el, sel);
       return el;
     },
     querySelector: (sel) => body.querySelector(sel),
@@ -487,6 +496,36 @@ vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
   await ext2.toggleContinuous();
   assert.equal(ext2.vad.active, false);
   assert.equal(sessionStore.has("wk_continuous_mode_v1"), false);
+
+  // 11. Talk / Stop & send button is mounted inside .chat-composer-row (not in #wk-voice-dock),
+  //     and findComposerButtons never confuses it with Pi Web's built-in Send or Stop buttons.
+  const dockEl = body.querySelector("#wk-voice-dock");
+  assert.ok(dockEl, "Floating voice dock should exist");
+  assert.equal(
+    dockEl.innerHTML.includes("wk-dock-talk"),
+    false,
+    "Talk button must not be placed on the floating voice dock"
+  );
+  assert.equal(
+    dockEl.innerHTML.includes("wk-dock-cancel"),
+    false,
+    "Cancel recording button must not be placed on the floating voice dock"
+  );
+  makeComposerMode("idle");
+  assert.equal(ext.ensureComposerVoiceButtons(), true);
+  const composerVoice = row.querySelector("#wk-composer-voice");
+  assert.ok(composerVoice, "Inline composer voice cluster must be mounted inside .chat-composer-row");
+  const inlineTalk = composerVoice.querySelector("#wk-composer-talk");
+  const inlineCancel = composerVoice.querySelector("#wk-composer-cancel");
+  assert.ok(inlineTalk, "Inline Talk button must exist");
+  assert.ok(inlineCancel, "Inline Cancel button must exist");
+  // Simulate recording state ("Stop & send") and ensure findComposerButtons still picks built-in Send.
+  inlineTalk.setAttribute("aria-label", "Stop and send voice");
+  inlineTalk.textContent = "Stop & send";
+  const detectedButtons = ext.findComposerButtons(textarea);
+  assert.ok(detectedButtons.sendBtn, "Built-in Send button must still be found");
+  assert.notEqual(detectedButtons.sendBtn, inlineTalk, "Inline Talk button must never be mistaken for Send");
+  assert.notEqual(detectedButtons.sendBtn, inlineCancel, "Inline Cancel button must never be mistaken for Send");
 
   console.log("JS_EXTENSION_TESTS_OK");
 })().catch((err) => {

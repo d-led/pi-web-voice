@@ -177,6 +177,69 @@
   background: var(--wk-rec);
 }
 
+/* Inline Talk / Stop & send button mounted inside Pi Web's chat composer row */
+#wk-composer-voice {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  align-self: flex-end;
+  font-family: var(--wk-font);
+}
+
+#wk-composer-voice .wk-composer-btn {
+  appearance: none;
+  border: 1px solid var(--wk-border);
+  background: var(--wk-bg-elev);
+  color: var(--wk-text);
+  border-radius: 8px;
+  height: 32px;
+  padding: 0 11px;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
+}
+
+#wk-composer-voice .wk-composer-btn:hover {
+  border-color: var(--wk-accent);
+}
+
+#wk-composer-voice .wk-composer-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+#wk-composer-voice .wk-composer-btn.wk-primary {
+  background: var(--wk-accent);
+  color: #ffffff;
+  border-color: transparent;
+}
+
+#wk-composer-voice .wk-composer-btn.wk-recording {
+  background: var(--wk-rec);
+  color: #ffffff;
+  border-color: transparent;
+  box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.25);
+}
+
+#wk-composer-voice .wk-composer-btn.wk-composer-cancel {
+  padding: 0 9px;
+  font-weight: 500;
+  color: var(--wk-muted);
+}
+
+#wk-composer-voice .wk-mic-icon {
+  flex-shrink: 0;
+}
+
 #wk-drawer-backdrop {
   position: fixed;
   inset: 0;

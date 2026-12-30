@@ -1016,7 +1016,10 @@
     let buttons = [];
     for (const container of containers) {
       const found = [...container.querySelectorAll("button:not([disabled])")].filter(
-        (btn) => !btn.closest("#wk-voice-dock") && !btn.closest("#wk-host-drawer")
+        (btn) =>
+          !btn.closest("#wk-voice-dock") &&
+          !btn.closest("#wk-host-drawer") &&
+          !btn.closest("#wk-composer-voice")
       );
       if (found.length) {
         buttons = found;
@@ -1521,22 +1524,60 @@
   }
 
   // =========================================================================
-  // 7. Draggable/Collapsible Voice Dock & Slide-Over Host Drawer UI
+  // 7. Draggable/Collapsible Voice Dock, Inline Composer Voice & Host Drawer UI
   // =========================================================================
   let dockEls = {};
+  let composerVoiceEls = {};
   let drawerEls = {};
+  let composerObserver = null;
+
+  function findMainComposerRow() {
+    const textarea = findComposerTextarea();
+    if (textarea) {
+      const row = textarea.closest(".chat-composer-row");
+      if (row && !row.closest("#wk-host-drawer")) return row;
+    }
+    const rows = [...document.querySelectorAll(".chat-composer-row")].filter(
+      (el) => !el.closest("#wk-host-drawer")
+    );
+    return rows.find((el) => Boolean(el.closest(".chat-input-shell"))) || rows[0] || null;
+  }
+
+  function ensureComposerVoiceButtons() {
+    const wrap = composerVoiceEls.wrap;
+    if (!wrap) return false;
+    const row = findMainComposerRow();
+    if (!row) return false;
+    if (wrap.parentElement !== row || !wrap.isConnected) {
+      row.appendChild(wrap);
+    }
+    return true;
+  }
 
   updateDockButtons = function _updateDockButtons() {
-    if (!dockEls.talkBtn) return;
+    ensureComposerVoiceButtons();
+    if (composerVoiceEls.talkBtn) {
+      const labelEl = composerVoiceEls.talkLabel;
+      if (state.recording) {
+        if (labelEl) labelEl.textContent = "Stop & send";
+        else composerVoiceEls.talkBtn.textContent = "Stop & send";
+        composerVoiceEls.talkBtn.className = "wk-composer-btn wk-recording";
+        composerVoiceEls.talkBtn.setAttribute("aria-label", "Stop and send voice");
+        composerVoiceEls.talkBtn.title = "Stop recording and send (Ctrl+Space)";
+        if (composerVoiceEls.cancelBtn) composerVoiceEls.cancelBtn.style.display = "inline-flex";
+      } else {
+        if (labelEl) labelEl.textContent = "Talk";
+        else composerVoiceEls.talkBtn.textContent = "Talk";
+        composerVoiceEls.talkBtn.className = "wk-composer-btn wk-primary";
+        composerVoiceEls.talkBtn.setAttribute("aria-label", "Talk");
+        composerVoiceEls.talkBtn.title = "Record voice (Ctrl+Space)";
+        if (composerVoiceEls.cancelBtn) composerVoiceEls.cancelBtn.style.display = "none";
+      }
+    }
+    if (!dockEls.dot) return;
     if (state.recording) {
-      dockEls.talkBtn.textContent = "Stop & send";
-      dockEls.talkBtn.className = "wk-recording";
-      dockEls.cancelBtn.style.display = "inline-flex";
       dockEls.dot.className = "wk-dot wk-rec";
     } else {
-      dockEls.talkBtn.textContent = "Talk";
-      dockEls.talkBtn.className = "wk-primary";
-      dockEls.cancelBtn.style.display = "none";
       const bridgeStatus = state.statusPayload?.bridge?.status;
       dockEls.dot.className = "wk-dot" + (bridgeStatus && bridgeStatus !== "ready" ? " wk-warn" : "");
     }
@@ -1810,8 +1851,6 @@
     dock.innerHTML = `
       <span class="wk-drag-handle" id="wk-dock-drag" title="Drag Voice Dock">⋮⋮</span>
       <span class="wk-dot" id="wk-dock-dot" title="Wilhelm host status"></span>
-      <button type="button" id="wk-dock-talk" class="wk-primary" title="Record voice (Ctrl+Space)">Talk</button>
-      <button type="button" id="wk-dock-cancel" style="display:none" title="Cancel recording (Esc)">Cancel</button>
       <button type="button" id="wk-dock-stop-reply" class="wk-danger" style="display:none" title="Abort reply & stop speech (Alt+S)">Stop reply</button>
       <button type="button" id="wk-dock-cont" class="wk-dock-item" title="Hands-free Continuous VAD (Alt+C)">Continuous</button>
       <button type="button" id="wk-dock-speak" class="wk-dock-item" title="Toggle spoken replies (Alt+M)">Speak: On</button>
@@ -1826,8 +1865,6 @@
       dock,
       dragHandle: dock.querySelector("#wk-dock-drag"),
       dot: dock.querySelector("#wk-dock-dot"),
-      talkBtn: dock.querySelector("#wk-dock-talk"),
-      cancelBtn: dock.querySelector("#wk-dock-cancel"),
       stopReplyBtn: dock.querySelector("#wk-dock-stop-reply"),
       contBtn: dock.querySelector("#wk-dock-cont"),
       speakBtn: dock.querySelector("#wk-dock-speak"),
@@ -1836,6 +1873,68 @@
       hostBtn: dock.querySelector("#wk-dock-host"),
       collapseBtn: dock.querySelector("#wk-dock-collapse"),
     };
+
+    const composerWrap = document.createElement("span");
+    composerWrap.id = "wk-composer-voice";
+    composerWrap.className = "wk-composer-voice";
+    const composerTalkBtn = document.createElement("button");
+    composerTalkBtn.type = "button";
+    composerTalkBtn.id = "wk-composer-talk";
+    composerTalkBtn.className = "wk-composer-btn wk-primary";
+    composerTalkBtn.title = "Record voice (Ctrl+Space)";
+    composerTalkBtn.setAttribute("aria-label", "Talk");
+    composerTalkBtn.innerHTML =
+      '<svg class="wk-mic-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      '<rect x="9" y="2" width="6" height="12" rx="3"></rect>' +
+      '<path d="M5 10v2a7 7 0 0 0 14 0v-2"></path>' +
+      '<line x1="12" y1="19" x2="12" y2="22"></line>' +
+      "</svg>";
+    const composerTalkLabel = document.createElement("span");
+    composerTalkLabel.className = "wk-composer-talk-label";
+    composerTalkLabel.textContent = "Talk";
+    composerTalkBtn.appendChild(composerTalkLabel);
+
+    const composerCancelBtn = document.createElement("button");
+    composerCancelBtn.type = "button";
+    composerCancelBtn.id = "wk-composer-cancel";
+    composerCancelBtn.className = "wk-composer-btn wk-composer-cancel";
+    composerCancelBtn.style.display = "none";
+    composerCancelBtn.title = "Cancel recording (Esc)";
+    composerCancelBtn.setAttribute("aria-label", "Cancel recording");
+    composerCancelBtn.textContent = "Cancel";
+
+    composerWrap.appendChild(composerTalkBtn);
+    composerWrap.appendChild(composerCancelBtn);
+    composerVoiceEls = {
+      wrap: composerWrap,
+      talkBtn: composerTalkBtn,
+      talkLabel: composerTalkLabel,
+      cancelBtn: composerCancelBtn,
+    };
+    ensureComposerVoiceButtons();
+
+    if (typeof MutationObserver === "function") {
+      let mountScheduled = false;
+      const scheduleMount = () => {
+        if (mountScheduled) return;
+        mountScheduled = true;
+        const run = () => {
+          mountScheduled = false;
+          ensureComposerVoiceButtons();
+        };
+        if (typeof window.requestAnimationFrame === "function") {
+          window.requestAnimationFrame(run);
+        } else {
+          setTimeout(run, 0);
+        }
+      };
+      composerObserver = new MutationObserver(() => {
+        if (!composerWrap.isConnected || !composerWrap.parentElement?.classList?.contains("chat-composer-row")) {
+          scheduleMount();
+        }
+      });
+      composerObserver.observe(document.body, { childList: true, subtree: true });
+    }
 
     setupDockDrag(dock, dockEls.dragHandle);
     try {
@@ -2057,11 +2156,11 @@
       void saveVoiceSettings({ speak: next });
     };
 
-    dockEls.talkBtn.addEventListener("click", () => {
+    composerVoiceEls.talkBtn.addEventListener("click", () => {
       if (state.recording) stopRecording({ cancel: false });
       else void startRecording({ fromContinuous: false });
     });
-    dockEls.cancelBtn.addEventListener("click", () => stopRecording({ cancel: true }));
+    composerVoiceEls.cancelBtn.addEventListener("click", () => stopRecording({ cancel: true }));
     dockEls.stopReplyBtn.addEventListener("click", () => void abortActiveReply());
     dockEls.contBtn.addEventListener("click", () => void toggleContinuous());
     dockEls.speakBtn.addEventListener("click", () => toggleSpeak(!state.speakEnabled));
@@ -2242,6 +2341,12 @@
 
     window.addEventListener("pagehide", () => {
       stopDockerLoginPoll();
+      if (composerObserver) {
+        try {
+          composerObserver.disconnect();
+        } catch (e) {}
+        composerObserver = null;
+      }
       if (state.dictation) stopDictationPolling(state.dictation);
       vad.stop();
       ttsQueue.clear();
@@ -2260,6 +2365,7 @@
       startNewSessionInPiWeb,
       replayLastAssistantReply,
       refreshHostStatus,
+      ensureComposerVoiceButtons,
       findComposerTextarea,
       mergeComposerText,
       findComposerButtons,
