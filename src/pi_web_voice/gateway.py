@@ -122,7 +122,7 @@ class _PiWebGateway:
         return Response(
             content=asset_path.read_bytes(),
             media_type=media,
-            headers={"Cache-Control": "no-cache"},
+            headers={"Cache-Control": "no-store"},
         )
 
     # -- Status & settings ----------------------------------------------
@@ -198,12 +198,13 @@ class _PiWebGateway:
 
     async def _extract_stt_input(
         self, request: Request
-    ) -> tuple[tuple[bytes, str, str, str, bool] | None, Response | None]:
+    ) -> tuple[tuple[bytes, str, str, str, bool, bool] | None, Response | None]:
         content_type = (request.headers.get("content-type") or "").lower()
         filename = "recording.webm"
         language_choice = self._prefs.language
         voice_choice = self._prefs.voice
         speak_flag = self._prefs.speak and self._state.speak_enabled
+        partial_flag = False
 
         if "multipart/form-data" in content_type:
             form = await request.form()
@@ -219,6 +220,8 @@ class _PiWebGateway:
                 voice_choice = str(form.get("voice"))
             if form.get("speak") is not None:
                 speak_flag = str(form.get("speak")).lower() in ("1", "true", "yes", "on")
+            if form.get("partial") is not None:
+                partial_flag = str(form.get("partial")).lower() in ("1", "true", "yes", "on")
         else:
             payload, err = await _read_json_object(request)
             if err is not None:
@@ -243,6 +246,8 @@ class _PiWebGateway:
                 voice_choice = str(payload["voice"])
             if "speak" in payload:
                 speak_flag = bool(payload["speak"])
+            if "partial" in payload:
+                partial_flag = bool(payload["partial"])
 
         if not audio_bytes:
             return None, JSONResponse({"error": "Empty audio recording"}, status_code=400)
@@ -250,14 +255,21 @@ class _PiWebGateway:
             return None, JSONResponse(
                 {"error": "Audio recording exceeds 50 MiB limit"}, status_code=413
             )
-        return (audio_bytes, filename, language_choice, voice_choice, speak_flag), None
+        return (
+            audio_bytes,
+            filename,
+            language_choice,
+            voice_choice,
+            speak_flag,
+            partial_flag,
+        ), None
 
     async def api_stt_transcribe(self, request: Request) -> Response:
         parsed, err = await self._extract_stt_input(request)
         if err is not None:
             return err
         assert parsed is not None
-        audio_bytes, filename, language_choice, voice_choice, speak_flag = parsed
+        audio_bytes, filename, language_choice, voice_choice, speak_flag, partial_flag = parsed
         force_lang = None if language_choice in ("", "auto") else language_choice
 
         def _run_stt():
@@ -270,6 +282,21 @@ class _PiWebGateway:
         try:
             result = await anyio.to_thread.run_sync(_run_stt)
         except Exception as exc:
+            if partial_flag:
+                return JSONResponse(
+                    {
+                        "text": "",
+                        "display_text": "",
+                        "prompt_text": "",
+                        "language": None,
+                        "probability": None,
+                        "new_session": False,
+                        "new_session_remainder": "",
+                        "tts_lang": None,
+                        "notes": [],
+                        "partial": True,
+                    }
+                )
             return JSONResponse({"error": f"Transcription failed: {exc}"}, status_code=500)
 
         text = (getattr(result, "text", "") or "").strip()
@@ -279,10 +306,27 @@ class _PiWebGateway:
         if getattr(self._state.transcriber, "load_warning", None):
             notes.append(str(self._state.transcriber.load_warning))
 
+        if partial_flag:
+            return JSONResponse(
+                {
+                    "text": text,
+                    "display_text": text,
+                    "prompt_text": text,
+                    "language": detected_lang,
+                    "probability": probability,
+                    "new_session": False,
+                    "new_session_remainder": "",
+                    "tts_lang": None,
+                    "notes": [],
+                    "partial": True,
+                }
+            )
+
         if not text:
             return JSONResponse(
                 {
                     "text": "",
+                    "display_text": "",
                     "prompt_text": "",
                     "language": detected_lang,
                     "probability": probability,
@@ -290,6 +334,7 @@ class _PiWebGateway:
                     "new_session_remainder": "",
                     "tts_lang": None,
                     "notes": notes,
+                    "partial": False,
                 }
             )
 
@@ -322,6 +367,7 @@ class _PiWebGateway:
                 "new_session_remainder": cmd_rest or "",
                 "tts_lang": tts_lang,
                 "notes": notes,
+                "partial": False,
             }
         )
 

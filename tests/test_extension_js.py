@@ -48,6 +48,13 @@ class FakeEl {
     this.innerHTML = "";
     this.listeners = new Map();
     this.clicked = 0;
+    this.isConnected = true;
+    this._selStart = 0;
+    this._selEnd = 0;
+  }
+  setSelectionRange(start, end) {
+    this._selStart = start;
+    this._selEnd = end;
   }
   appendChild(child) {
     child.parentElement = this;
@@ -76,6 +83,7 @@ class FakeEl {
       if (sel.startsWith("#") && cur.id === sel.slice(1)) return cur;
       if (sel.startsWith(".") && cur.classList.contains(sel.slice(1))) return cur;
       if (sel === "form" && cur.tagName === "FORM") return cur;
+      if (sel === "fieldset" && cur.tagName === "FIELDSET") return cur;
       cur = cur.parentElement;
     }
     return null;
@@ -111,10 +119,12 @@ class FakeEl {
 }
 
 const body = new FakeEl("body");
+const shell = new FakeEl("fieldset", { class: "chat-input-shell" });
 const row = new FakeEl("div", { class: "chat-composer-row" });
 const textarea = new FakeEl("textarea", { class: "chat-input-textarea" });
 row.appendChild(textarea);
-body.appendChild(row);
+shell.appendChild(row);
+body.appendChild(shell);
 
 // Keep track of submitted messages + simulated composer attachments.
 let composerAttachments = ["screenshot.png"];
@@ -167,7 +177,18 @@ const sandbox = {
   clearInterval: () => {},
   performance: { now: () => Date.now() },
   Event: class Event { constructor(type) { this.type = type; } },
+  InputEvent: class InputEvent { constructor(type, opts) { this.type = type; Object.assign(this, opts); } },
   KeyboardEvent: class KeyboardEvent { constructor(type, opts) { this.type = type; Object.assign(this, opts); } },
+  Blob: class Blob { constructor(parts, opts) { this.parts = parts; this.type = opts?.type || ""; } },
+  FormData: class FormData {
+    constructor() { this.fields = new Map(); }
+    append(k, v) { this.fields.set(k, v); }
+    get(k) { return this.fields.get(k); }
+  },
+  AbortController: class AbortController {
+    constructor() { this.signal = { aborted: false }; }
+    abort() { this.signal.aborted = true; }
+  },
   HTMLTextAreaElement: { prototype: {} },
   navigator: {},
   innerWidth: 1280,
@@ -175,6 +196,13 @@ const sandbox = {
   addEventListener: () => {},
   fetch: async (url, init) => {
     fetchCalls.push({ url, init });
+    if (url === "/wk/api/stt/transcribe" && init?.body?.get?.("partial") === "true") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ text: "streaming live words", display_text: "streaming live words", partial: true }),
+      };
+    }
     return { ok: true, status: 200, json: async () => ({}) };
   },
   document: {
@@ -279,6 +307,86 @@ vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
   assert.deepEqual(submissions, [
     { kind: "followup", text: "Next task: update docs", attachments: ["spec.png"] },
   ]);
+
+  // 6. Live streaming dictation appends progressively into chat composer before sending,
+  //    preserving pre-existing typed text, attachments, and concurrent @file uploads.
+  submissions = [];
+  makeComposerMode("idle");
+  ext.state.isStreaming = false;
+  textarea.value = "Please review:";
+  composerAttachments = ["diagram.png"];
+  const liveSession = ext.beginDictationSession({ fromContinuous: true, mimeType: "audio/webm" });
+
+  // Stream partial #1 -> appears in composer immediately after existing draft
+  ext.applyDictationToComposer(liveSession, "the login");
+  assert.equal(textarea.value, "Please review: the login");
+  assert.deepEqual(composerAttachments, ["diagram.png"]);
+  assert.equal(textarea._selStart, textarea.value.length);
+
+  // Simulate async non-image file upload inserting "@auth.ts" at the end while speaking
+  textarea.value = textarea.value + " @auth.ts";
+
+  // Stream partial #2 -> keeps BOTH pre-existing text AND "@auth.ts", updates streamed words
+  ext.applyDictationToComposer(liveSession, "the login flow");
+  assert.equal(textarea.value, "Please review: @auth.ts the login flow");
+  assert.deepEqual(composerAttachments, ["diagram.png"]);
+
+  // Final submission replaces only the streamed suffix and sends combined text + attachments
+  const okStreamed = await ext.submitPromptToPiWeb("the login flow carefully.", {
+    dictationSession: liveSession,
+  });
+  ext.stopDictationPolling(liveSession);
+  assert.equal(okStreamed, true);
+  assert.deepEqual(submissions, [
+    {
+      kind: "send",
+      text: "Please review: @auth.ts the login flow carefully.",
+      attachments: ["diagram.png"],
+    },
+  ]);
+
+  // 7. Cancelling a recording reverts ONLY the streamed voice tail and keeps typed draft + attachments.
+  makeComposerMode("idle");
+  textarea.value = "Keep this draft";
+  composerAttachments = ["mockup.png"];
+  const cancelSession = ext.beginDictationSession({ fromContinuous: true, mimeType: "audio/webm" });
+  ext.applyDictationToComposer(cancelSession, "accidental noise");
+  assert.equal(textarea.value, "Keep this draft accidental noise");
+  ext.revertDictationSession(cancelSession);
+  ext.stopDictationPolling(cancelSession);
+  assert.equal(textarea.value, "Keep this draft");
+  assert.deepEqual(composerAttachments, ["mockup.png"]);
+
+  // 8. streamPartialTranscript sends partial=true and streams words into composer during recording.
+  fetchCalls.length = 0;
+  makeComposerMode("idle");
+  textarea.value = "Draft:";
+  composerAttachments = ["chart.png"];
+  ext.state.recording = true;
+  ext.state.recordingCancelled = false;
+  ext.state.mediaChunks = [new Uint8Array([1, 2]), new Uint8Array([3, 4])];
+  const pollSession = ext.beginDictationSession({ fromContinuous: true, mimeType: "audio/webm" });
+  await ext.streamPartialTranscript(pollSession);
+  ext.stopDictationPolling(pollSession);
+  ext.state.recording = false;
+  ext.state.mediaChunks = [];
+  assert.equal(textarea.value, "Draft: streaming live words");
+  assert.deepEqual(composerAttachments, ["chart.png"]);
+  assert.equal(
+    fetchCalls.some((c) => c.url === "/wk/api/stt/transcribe" && c.init?.body?.get?.("partial") === "true"),
+    true,
+    "Partial streaming pass must post partial=true to /wk/api/stt/transcribe"
+  );
+
+  // 9. When side chat textarea is also mounted earlier in DOM, findComposerTextarea prefers main composer.
+  const sideChatTextarea = new FakeEl("textarea", {
+    class: "chat-input-textarea",
+    "aria-label": "Ask in side chat",
+  });
+  body.children.unshift(sideChatTextarea);
+  sideChatTextarea.parentElement = body;
+  assert.equal(ext.findComposerTextarea(), textarea);
+  body.children.shift();
 
   console.log("JS_EXTENSION_TESTS_OK");
 })().catch((err) => {

@@ -333,8 +333,9 @@
   };
 
   class ContinuousVad {
-    constructor({ isRecording, usesPreRoll, isPlaying, onSpeechStart, onSpeechEnd, onStatus }) {
+    constructor({ isRecording, isBusy, usesPreRoll, isPlaying, onSpeechStart, onSpeechEnd, onStatus }) {
       this._isRecording = isRecording;
+      this._isBusy = isBusy || (() => false);
       this._usesPreRoll = usesPreRoll;
       this._isPlaying = isPlaying;
       this._onSpeechStart = onSpeechStart;
@@ -509,6 +510,11 @@
         return;
       }
 
+      if (this._isBusy()) {
+        this._voicedSince = 0;
+        return;
+      }
+
       if (now < this._cooldownUntil) return;
 
       const playing = this._isPlaying();
@@ -582,6 +588,7 @@
     activeEventSource: null,
     isStreaming: false,
     recording: false,
+    transcribing: false,
     recordingUsesPreRoll: false,
     speakEnabled: true,
     bargeInMode: "steer",
@@ -600,6 +607,8 @@
     mediaChunks: [],
     mediaStream: null,
     recordingCancelled: false,
+    dictationGen: 0,
+    dictation: null,
     dockerPollTimer: null,
   };
 
@@ -613,6 +622,7 @@
 
   const vad = new ContinuousVad({
     isRecording: () => state.recording,
+    isBusy: () => state.transcribing,
     usesPreRoll: () => state.recordingUsesPreRoll,
     isPlaying: () => ttsQueue.isPlaying,
     onSpeechStart: () => void startRecording({ fromContinuous: true }),
@@ -778,14 +788,30 @@
   // =========================================================================
   // 5. Delivering Transcribed Speech & Voice Commands into Pi Web
   // =========================================================================
+  const LIVE_STT_INTERVAL_MS = 650;
+  const LIVE_STT_MIN_CHUNKS = 2;
+
+  function isVisibleComposerTextarea(el) {
+    if (!el || el.disabled || el.closest("#wk-host-drawer")) return false;
+    const fieldset = el.closest("fieldset");
+    if (fieldset && fieldset.disabled) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 40 && rect.height > 12;
+  }
+
   function findComposerTextarea() {
-    const exact = document.querySelector("textarea.chat-input-textarea");
-    if (exact && !exact.disabled && !exact.closest("#wk-host-drawer")) {
-      const rect = exact.getBoundingClientRect();
-      if (rect.width > 40 && rect.height > 12) return exact;
+    const allExact = [...document.querySelectorAll("textarea.chat-input-textarea")].filter(
+      isVisibleComposerTextarea
+    );
+    if (allExact.length) {
+      const active = allExact.find((el) => el === document.activeElement);
+      if (active) return active;
+      const main = allExact.find((el) => Boolean(el.closest(".chat-input-shell")));
+      if (main) return main;
+      return allExact[0];
     }
     const candidates = [...document.querySelectorAll("textarea")].filter((el) => {
-      if (el.closest("#wk-host-drawer") || el.disabled) return false;
+      if (!isVisibleComposerTextarea(el)) return false;
       const rect = el.getBoundingClientRect();
       return rect.width > 80 && rect.height > 16;
     });
@@ -794,10 +820,28 @@
   }
 
   function setReactTextareaValue(textarea, value) {
+    const next = String(value ?? "");
+    const prev = String(textarea.value ?? "");
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
-    if (setter) setter.call(textarea, value);
-    else textarea.value = value;
-    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    if (setter) setter.call(textarea, next);
+    else textarea.value = next;
+    // Ensure React's internal _valueTracker sees a change even if value was mutated directly.
+    if (textarea._valueTracker && prev !== next) {
+      try {
+        textarea._valueTracker.setValue(prev);
+      } catch (e) {}
+    }
+    // Keep caret at the end so @file / #session / /command popups do not open mid-draft.
+    try {
+      if (typeof textarea.setSelectionRange === "function") {
+        textarea.setSelectionRange(next.length, next.length);
+      }
+    } catch (e) {}
+    const inputEvt =
+      typeof InputEvent === "function"
+        ? new InputEvent("input", { bubbles: true, inputType: "insertText", data: next })
+        : new Event("input", { bubbles: true });
+    textarea.dispatchEvent(inputEvt);
     textarea.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
@@ -809,21 +853,134 @@
     return /\s$/.test(existing) ? existing + dictated : `${existing} ${dictated}`;
   }
 
+  function resolveSessionTextarea(session) {
+    if (
+      session?.textarea &&
+      (session.textarea.isConnected === undefined || session.textarea.isConnected) &&
+      isVisibleComposerTextarea(session.textarea)
+    ) {
+      return session.textarea;
+    }
+    const found = findComposerTextarea();
+    if (session && found) session.textarea = found;
+    return found;
+  }
+
+  function reconcileDictationBase(session, currentValue) {
+    const current = String(currentValue || "");
+    if (session.appliedFull === null) {
+      session.baseText = current;
+      return;
+    }
+    if (current === session.appliedFull) return;
+    const basePrefix = session.baseText.trim() ? session.baseText : "";
+    const prevSuffix =
+      basePrefix && session.appliedFull.startsWith(basePrefix)
+        ? session.appliedFull.slice(basePrefix.length)
+        : session.appliedFull;
+    if (prevSuffix && current.endsWith(prevSuffix)) {
+      session.baseText = current.slice(0, current.length - prevSuffix.length);
+      return;
+    }
+    if (session.appliedFull && current.startsWith(session.appliedFull)) {
+      const extra = current.slice(session.appliedFull.length);
+      session.baseText = mergeComposerText(session.baseText, extra);
+      return;
+    }
+    session.baseText = current;
+  }
+
+  function applyDictationToComposer(session, voiceText) {
+    const textarea = resolveSessionTextarea(session);
+    if (!textarea) return null;
+    const current = String(textarea.value || "");
+    reconcileDictationBase(session, current);
+    const cleaned = String(voiceText || "").trim();
+    const merged = mergeComposerText(session.baseText, cleaned);
+    if (merged !== current) {
+      setReactTextareaValue(textarea, merged);
+    }
+    session.streamedText = cleaned;
+    session.appliedFull = merged;
+    return textarea;
+  }
+
+  function revertDictationSession(session) {
+    if (!session || session.appliedFull === null) return;
+    const textarea = resolveSessionTextarea(session);
+    if (!textarea) return;
+    const current = String(textarea.value || "");
+    reconcileDictationBase(session, current);
+    if (session.baseText !== current) {
+      setReactTextareaValue(textarea, session.baseText);
+    }
+    session.streamedText = "";
+    session.appliedFull = null;
+  }
+
+  function stopDictationPolling(session) {
+    if (!session) return;
+    if (session.timer !== null) {
+      window.clearInterval(session.timer);
+      session.timer = null;
+    }
+    if (session.abortCtrl) {
+      try {
+        session.abortCtrl.abort();
+      } catch (e) {}
+      session.abortCtrl = null;
+    }
+    session.inFlight = false;
+  }
+
+  function beginDictationSession({ fromContinuous = false, mimeType = "" } = {}) {
+    if (state.dictation) stopDictationPolling(state.dictation);
+    state.dictationGen += 1;
+    const textarea = findComposerTextarea();
+    const session = {
+      gen: state.dictationGen,
+      fromContinuous: Boolean(fromContinuous),
+      mimeType: mimeType || "audio/webm",
+      textarea,
+      baseText: textarea ? String(textarea.value || "") : "",
+      appliedFull: null,
+      streamedText: "",
+      lastChunkCount: 0,
+      inFlight: false,
+      abortCtrl: null,
+      timer: null,
+    };
+    state.dictation = session;
+    session.timer = window.setInterval(() => {
+      void streamPartialTranscript(session);
+    }, LIVE_STT_INTERVAL_MS);
+    return session;
+  }
+
   const SEND_LABEL_RE = /send|отправ|senden|傳送|发送|إرسال|전송|送信/i;
   const STEER_LABEL_RE = /steer|вклинить|引導|引导|توجيه|끼워넣기/i;
   const FOLLOWUP_LABEL_RE = /follow[- ]?up|в\s*очередь|後續|后续|متابعة|대기열/i;
   const STOP_LABEL_RE = /\bstop\b|стоп|停止|إيقاف|중지/i;
 
   function findComposerButtons(textarea) {
-    const container =
-      textarea.closest(".chat-composer-row") ||
-      textarea.parentElement?.parentElement ||
-      textarea.parentElement;
-    if (!container) return { sendBtn: null, steerBtn: null, followUpBtn: null };
+    const containers = [
+      textarea.closest(".chat-composer-row"),
+      textarea.parentElement,
+      textarea.parentElement?.parentElement,
+    ].filter((el, idx, arr) => Boolean(el) && arr.indexOf(el) === idx);
 
-    const buttons = [...container.querySelectorAll("button:not([disabled])")].filter(
-      (btn) => !btn.closest("#wk-voice-dock") && !btn.closest("#wk-host-drawer")
-    );
+    let buttons = [];
+    for (const container of containers) {
+      const found = [...container.querySelectorAll("button:not([disabled])")].filter(
+        (btn) => !btn.closest("#wk-voice-dock") && !btn.closest("#wk-host-drawer")
+      );
+      if (found.length) {
+        buttons = found;
+        break;
+      }
+    }
+    if (!buttons.length) return { sendBtn: null, steerBtn: null, followUpBtn: null };
+
     const labelOf = (btn) =>
       `${btn.getAttribute("aria-label") || ""} ${btn.getAttribute("title") || ""} ${btn.textContent || ""}`.trim();
 
@@ -945,19 +1102,51 @@
     return true;
   }
 
-  async function submitPromptToPiWeb(promptText, { bargeInMode = state.bargeInMode } = {}) {
+  async function waitForComposerAction(textarea, { mode = "steer", timeoutMs = 260 } = {}) {
+    const started = performance.now();
+    // Always yield at least once so React flushes state & updates button onClick closures.
+    await new Promise((r) => setTimeout(r, 25));
+    while (true) {
+      const buttons = findComposerButtons(textarea);
+      const hasTarget =
+        state.isStreaming || buttons.steerBtn || buttons.followUpBtn
+          ? Boolean(mode === "followup" ? buttons.followUpBtn : buttons.steerBtn)
+          : Boolean(buttons.sendBtn);
+      if (hasTarget || performance.now() - started >= timeoutMs) {
+        return buttons;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  }
+
+  async function submitPromptToPiWeb(
+    promptText,
+    { bargeInMode = state.bargeInMode, dictationSession = null } = {}
+  ) {
     const text = String(promptText || "").trim();
     if (!text) return false;
 
     const mode = bargeInMode === "followup" || bargeInMode === "abort" ? bargeInMode : "steer";
-    const textarea = findComposerTextarea();
+    let textarea = dictationSession ? resolveSessionTextarea(dictationSession) : findComposerTextarea();
+
+    // If a composer exists in the DOM but is briefly busy (e.g. fieldset disabled), wait rather than
+    // bypassing the composer and losing typed text or attachments.
+    if (!textarea && document.querySelector("textarea.chat-input-textarea")) {
+      for (let i = 0; i < 10 && !textarea; i++) {
+        await new Promise((r) => setTimeout(r, 25));
+        textarea = findComposerTextarea();
+      }
+    }
 
     if (textarea) {
       textarea.focus();
-      setReactTextareaValue(textarea, mergeComposerText(textarea.value, text));
-      await new Promise((r) => setTimeout(r, 40));
+      if (dictationSession) {
+        applyDictationToComposer(dictationSession, text);
+      } else {
+        setReactTextareaValue(textarea, mergeComposerText(textarea.value, text));
+      }
 
-      let { sendBtn, steerBtn, followUpBtn } = findComposerButtons(textarea);
+      let { sendBtn, steerBtn, followUpBtn } = await waitForComposerAction(textarea, { mode });
       if (state.isStreaming || steerBtn || followUpBtn) {
         if (mode === "abort") {
           await abortActiveReply();
@@ -1011,8 +1200,55 @@
     return "";
   }
 
+  function buildSttFormData(blob, { partial = false } = {}) {
+    const form = new FormData();
+    const ext = blob.type.includes("ogg") ? "ogg" : blob.type.includes("mp4") ? "m4a" : "webm";
+    form.append("audio", blob, `recording.${ext}`);
+    form.append("language", state.languageChoice);
+    form.append("voice", state.voiceChoice);
+    form.append("speak", state.speakEnabled ? "true" : "false");
+    if (partial) form.append("partial", "true");
+    return form;
+  }
+
+  async function streamPartialTranscript(session) {
+    if (!session || session.inFlight) return;
+    if (!state.recording || state.recordingCancelled || session.gen !== state.dictationGen) return;
+    if (state.statusPayload?.stt?.loading) return;
+    if (state.mediaChunks.length < LIVE_STT_MIN_CHUNKS) return;
+    if (state.mediaChunks.length <= session.lastChunkCount) return;
+
+    const chunks = state.mediaChunks.slice();
+    session.lastChunkCount = chunks.length;
+    session.inFlight = true;
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    session.abortCtrl = ctrl;
+
+    try {
+      const blob = new Blob(chunks, { type: session.mimeType || "audio/webm" });
+      const res = await fetch("/wk/api/stt/transcribe", {
+        method: "POST",
+        body: buildSttFormData(blob, { partial: true }),
+        signal: ctrl ? ctrl.signal : undefined,
+      });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => ({}));
+      state.sttLoaded = true;
+      if (!state.recording || state.recordingCancelled || session.gen !== state.dictationGen) return;
+      const partialText = String(data.display_text || data.text || "").trim();
+      if (partialText) {
+        applyDictationToComposer(session, partialText);
+      }
+    } catch (e) {
+      // Aborted or transient decode error on unfinalized partial blob — ignore cleanly.
+    } finally {
+      if (session.abortCtrl === ctrl) session.abortCtrl = null;
+      session.inFlight = false;
+    }
+  }
+
   async function startRecording({ fromContinuous = false } = {}) {
-    if (state.recording) return true;
+    if (state.recording || state.transcribing) return true;
     if (!navigator.mediaDevices?.getUserMedia) {
       setStatus("Mic API unavailable (open http://127.0.0.1)");
       return false;
@@ -1058,6 +1294,10 @@
     state.mediaChunks = [];
     state.recording = true;
     state.recordingUsesPreRoll = usedPreRoll;
+    const dictationSession = beginDictationSession({
+      fromContinuous,
+      mimeType: mimeType || "audio/webm",
+    });
     vad.onRecordingStart(fromContinuous);
     updateDockButtons();
     setStatus("Listening…");
@@ -1073,6 +1313,8 @@
       state.recording = false;
       state.recordingUsesPreRoll = false;
       state.mediaRecorder = null;
+      stopDictationPolling(dictationSession);
+      if (state.dictation === dictationSession) state.dictation = null;
       if (state.mediaStream) {
         try {
           state.mediaStream.getTracks().forEach((t) => t.stop());
@@ -1082,16 +1324,21 @@
       updateDockButtons();
 
       if (wasCancelled) {
+        revertDictationSession(dictationSession);
         setStatus("Recording cancelled");
         ttsQueue.unmute();
         return;
       }
       if (!chunks.length) {
+        revertDictationSession(dictationSession);
         setStatus("Nothing recorded");
         ttsQueue.unmute();
         return;
       }
-      await transcribeAndSend(new Blob(chunks, { type: mimeType || "audio/webm" }));
+      await transcribeAndSend(
+        new Blob(chunks, { type: mimeType || "audio/webm" }),
+        dictationSession
+      );
     };
 
     recorder.start(200);
@@ -1101,6 +1348,7 @@
   function stopRecording({ cancel = false } = {}) {
     if (!state.recording || !state.mediaRecorder) return false;
     state.recordingCancelled = cancel;
+    if (state.dictation) stopDictationPolling(state.dictation);
     vad.onManualStop();
     try {
       if (state.mediaRecorder.state !== "inactive") state.mediaRecorder.stop();
@@ -1108,7 +1356,8 @@
     return true;
   }
 
-  async function transcribeAndSend(blob) {
+  async function transcribeAndSend(blob, dictationSession = null) {
+    state.transcribing = true;
     setStatus("Transcribing locally…");
     const startedAt = performance.now();
     let checkingStatus = false;
@@ -1133,54 +1382,59 @@
       setStatus(`Transcribing locally… (${elapsed}s)`);
     }, 1500);
 
-    const form = new FormData();
-    const ext = blob.type.includes("ogg") ? "ogg" : blob.type.includes("mp4") ? "m4a" : "webm";
-    form.append("audio", blob, `recording.${ext}`);
-    form.append("language", state.languageChoice);
-    form.append("voice", state.voiceChoice);
-    form.append("speak", state.speakEnabled ? "true" : "false");
-
-    let data;
     try {
-      const res = await fetch("/wk/api/stt/transcribe", { method: "POST", body: form });
-      data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setStatus(data.error || "Transcription failed");
+      let data;
+      try {
+        const res = await fetch("/wk/api/stt/transcribe", {
+          method: "POST",
+          body: buildSttFormData(blob, { partial: false }),
+        });
+        data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          revertDictationSession(dictationSession);
+          setStatus(data.error || "Transcription failed");
+          ttsQueue.unmute();
+          return;
+        }
+        state.sttLoaded = true;
+      } catch (err) {
+        revertDictationSession(dictationSession);
+        setStatus(`STT error: ${err}`);
+        ttsQueue.unmute();
+        return;
+      } finally {
+        window.clearInterval(progressTimer);
+      }
+
+      if (!data.text) {
+        revertDictationSession(dictationSession);
+        setStatus("Didn't hear anything");
         ttsQueue.unmute();
         return;
       }
-      state.sttLoaded = true;
-    } catch (err) {
-      setStatus(`STT error: ${err}`);
-      ttsQueue.unmute();
-      return;
+
+      ttsQueue.clear();
+      if (state.isStreaming) state.suppressTtsUntilNextMessage = true;
+      if (data.tts_lang) state.fallbackLang = data.tts_lang;
+
+      if (data.new_session) {
+        revertDictationSession(dictationSession);
+        setStatus("Starting new session…");
+        await startNewSessionInPiWeb(data.prompt_text || data.new_session_remainder);
+        setStatus("New session started");
+        return;
+      }
+
+      const ok = await submitPromptToPiWeb(data.prompt_text || data.text, {
+        bargeInMode: state.bargeInMode,
+        dictationSession,
+      });
+      if (data.notes?.length) setStatus(data.notes[0]);
+      else if (!ok) setStatus("Could not locate composer");
+      else if (!state.isStreaming) setStatus("Sent to Pi");
     } finally {
-      window.clearInterval(progressTimer);
+      state.transcribing = false;
     }
-
-    if (!data.text) {
-      setStatus("Didn't hear anything");
-      ttsQueue.unmute();
-      return;
-    }
-
-    ttsQueue.clear();
-    if (state.isStreaming) state.suppressTtsUntilNextMessage = true;
-    if (data.tts_lang) state.fallbackLang = data.tts_lang;
-
-    if (data.new_session) {
-      setStatus("Starting new session…");
-      await startNewSessionInPiWeb(data.prompt_text || data.new_session_remainder);
-      setStatus("New session started");
-      return;
-    }
-
-    const ok = await submitPromptToPiWeb(data.prompt_text || data.text, {
-      bargeInMode: state.bargeInMode,
-    });
-    if (data.notes?.length) setStatus(data.notes[0]);
-    else if (!ok) setStatus("Could not locate composer");
-    else if (!state.isStreaming) setStatus("Sent to Pi");
   }
 
   async function toggleContinuous() {
@@ -1931,6 +2185,7 @@
 
     window.addEventListener("pagehide", () => {
       stopDockerLoginPoll();
+      if (state.dictation) stopDictationPolling(state.dictation);
       vad.stop();
       ttsQueue.clear();
     });
@@ -1942,8 +2197,14 @@
       toggleContinuous,
       replayLastAssistantReply,
       refreshHostStatus,
+      findComposerTextarea,
       mergeComposerText,
       findComposerButtons,
+      beginDictationSession,
+      applyDictationToComposer,
+      revertDictationSession,
+      stopDictationPolling,
+      streamPartialTranscript,
       submitPromptToPiWeb,
       handleAgentEvent,
       state,

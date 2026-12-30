@@ -163,6 +163,46 @@ def test_gateway_proxy_and_voice_endpoints(tmp_path):
         body = stt.json()
         assert body["new_session"] is True
         assert body["prompt_text"] == "check status"
+        assert body["partial"] is False
+
+        # Partial streaming STT does not trigger new_session command and marks partial=True
+        partial = client.post(
+            "/wk/api/stt/transcribe",
+            json={"audio_b64": base64.b64encode(b"audio").decode("ascii"), "partial": True},
+        )
+        assert partial.status_code == 200
+        pbody = partial.json()
+        assert pbody["partial"] is True
+        assert pbody["new_session"] is False
+        assert pbody["text"] == "new session check status"
+
+        # Partial streaming STT returns empty 200 on short/undecodable chunks instead of 500
+        orig_transcribe = state.transcriber.transcribe
+
+        def _failing_transcribe(_path: str, language: str | None = None) -> Transcription:
+            raise ValueError("could not decode any audio")
+
+        state.transcriber.transcribe = _failing_transcribe
+        try:
+            partial_err = client.post(
+                "/wk/api/stt/transcribe",
+                json={"audio_b64": base64.b64encode(b"partial").decode("ascii"), "partial": True},
+            )
+            assert partial_err.status_code == 200
+            assert partial_err.json()["text"] == ""
+            assert partial_err.json()["partial"] is True
+
+            final_err = client.post(
+                "/wk/api/stt/transcribe",
+                json={"audio_b64": base64.b64encode(b"bad").decode("ascii")},
+            )
+            assert final_err.status_code == 500
+        finally:
+            state.transcriber.transcribe = orig_transcribe
+
+        # Static extension assets disable stale browser caching
+        asset_resp = client.get("/wk/assets/wilhelm-extension.js")
+        assert asset_resp.headers.get("cache-control") == "no-store"
 
         # TTS synthesize & test
         wav = client.post("/wk/api/tts/synthesize", json={"text": "Hello **world**!"})
