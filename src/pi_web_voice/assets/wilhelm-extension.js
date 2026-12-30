@@ -117,7 +117,7 @@
       this._controllers = new Set();
       this._generation = 0;
       this._fallbackLang = "en";
-      this._voiceChoice = "auto";
+      this._voiceChoice = "en";
     }
 
     setConfig({ enabled, voiceChoice, fallbackLang }) {
@@ -586,8 +586,8 @@
     speakEnabled: true,
     bargeInMode: "steer",
     suppressTtsUntilNextMessage: false,
-    voiceChoice: "auto",
-    languageChoice: "auto",
+    voiceChoice: "en",
+    languageChoice: "en",
     engineLanguages: ["en", "de", "ru"],
     fallbackLang: "en",
     sttLoaded: false,
@@ -1245,8 +1245,8 @@
     const vals = settingsPayload.values || {};
     const opts = settingsPayload.options || {};
 
-    state.languageChoice = vals.language || "auto";
-    state.voiceChoice = vals.voice || "auto";
+    state.languageChoice = vals.language || "en";
+    state.voiceChoice = vals.voice || "en";
     state.speakEnabled = vals.speak !== false;
     state.bargeInMode = vals.barge_in_mode || "steer";
     state.engineLanguages = Array.isArray(settingsPayload.engine_languages)

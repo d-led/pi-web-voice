@@ -137,6 +137,8 @@ def test_gateway_proxy_and_voice_endpoints(tmp_path):
         # Status & settings persistence
         status = client.get("/wk/api/status").json()
         assert status["bridge"]["status"] == "ready"
+        assert status["settings"]["values"]["language"] == "en"
+        assert status["settings"]["values"]["voice"] == "en"
         assert status["settings"]["values"]["barge_in_mode"] == "steer"
         barge_opts = [o["value"] for o in status["settings"]["options"]["barge_in_mode"]]
         assert barge_opts == ["steer", "followup", "abort"]

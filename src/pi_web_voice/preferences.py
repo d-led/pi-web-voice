@@ -150,8 +150,8 @@ class VoicePreferences:
         self._state = state
         self._lock = threading.Lock()
         self._cookie_restored = False
-        self.language: str = "auto"
-        self.voice: str = "auto"
+        self.language: str = "en"
+        self.voice: str = "en"
         self.speak: bool = True
         self.barge_in_mode: str = "steer"
         self._load_persisted()
@@ -275,7 +275,7 @@ class VoicePreferences:
         with self._lock:
             self._cookie_restored = True
             if "language" in payload:
-                raw_lang = str(payload["language"] or "auto").strip().lower()
+                raw_lang = str(payload["language"] or "en").strip().lower()
                 if raw_lang in {"auto", "en", "de", "ru"}:
                     self.language = raw_lang
             if "speak" in payload:
@@ -298,7 +298,7 @@ class VoicePreferences:
         engine = normalize_engine_id(getattr(self._state.speaker, "engine", "piper"))
         with self._lock:
             if "voice" in payload:
-                raw_voice = str(payload["voice"] or "auto").strip().lower()
+                raw_voice = str(payload["voice"] or "en").strip().lower()
                 if raw_voice == "auto" or raw_voice in engine_languages(engine):
                     self.voice = raw_voice
             elif self.voice != "auto" and self.voice not in engine_languages(engine):

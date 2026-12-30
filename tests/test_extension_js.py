@@ -204,6 +204,8 @@ vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
 (async () => {
   const ext = sandbox.__wkHostExtension;
   assert.ok(ext, "__wkHostExtension should be registered");
+  assert.equal(ext.state.languageChoice, "en");
+  assert.equal(ext.state.voiceChoice, "en");
 
   // 1. mergeComposerText appends cleanly without overwriting existing draft.
   assert.equal(ext.mergeComposerText("", "hello"), "hello");

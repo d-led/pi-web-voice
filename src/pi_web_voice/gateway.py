@@ -341,7 +341,7 @@ class _PiWebGateway:
         )
         supported = engine_languages(engine)
 
-        requested_voice = str(payload.get("voice") or self._prefs.voice or "auto").strip().lower()
+        requested_voice = str(payload.get("voice") or self._prefs.voice or "en").strip().lower()
         fallback_lang = str(payload.get("fallback_language") or "en").strip().lower()
         if requested_voice != "auto":
             lang = normalize_language(requested_voice)
@@ -382,7 +382,7 @@ class _PiWebGateway:
             return JSONResponse(
                 {"prompt_text": "", "constrained": False, "tts_lang": None, "notes": []}
             )
-        voice_choice = str(payload.get("voice") or self._prefs.voice or "auto")
+        voice_choice = str(payload.get("voice") or self._prefs.voice or "en")
         speak_flag = (
             bool(payload["speak"])
             if "speak" in payload
