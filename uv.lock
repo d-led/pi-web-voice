@@ -286,19 +286,25 @@ wheels = [
 [[package]]
 name = "local-speech-server"
 version = "0.1.0"
-source = { git = "https://github.com/zubtsov/local-speech-server.git#84f5ef84ad8b05a69db10f6d0ff9152b1b7fb81e" }
+source = { git = "https://github.com/zubtsov/local-speech-server.git#4890e1fdaa19e07863e8c8169647cb0a2880cfa0" }
 dependencies = [
     { name = "anyio" },
-    { name = "av" },
-    { name = "faster-whisper" },
     { name = "httpx" },
-    { name = "huggingface-hub" },
-    { name = "nvidia-cublas-cu12", marker = "sys_platform == 'win32'" },
-    { name = "nvidia-cudnn-cu12", marker = "sys_platform == 'win32'" },
-    { name = "piper-tts" },
     { name = "python-multipart" },
     { name = "starlette" },
     { name = "uvicorn" },
+]
+
+[package.optional-dependencies]
+full = [
+    { name = "av" },
+    { name = "faster-whisper" },
+    { name = "huggingface-hub" },
+    { name = "numpy" },
+    { name = "nvidia-cublas-cu12", marker = "sys_platform == 'win32'" },
+    { name = "nvidia-cudnn-cu12", marker = "sys_platform == 'win32'" },
+    { name = "onnxruntime" },
+    { name = "piper-tts" },
 ]
 
 [[package]]
@@ -428,6 +434,11 @@ dependencies = [
     { name = "uvicorn" },
 ]
 
+[package.optional-dependencies]
+local-speech = [
+    { name = "local-speech-server", extra = ["full"] },
+]
+
 [package.dev-dependencies]
 dev = [
     { name = "pytest" },
@@ -439,10 +450,12 @@ requires-dist = [
     { name = "anyio", specifier = ">=4,<5" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "local-speech-server", git = "https://github.com/zubtsov/local-speech-server.git" },
+    { name = "local-speech-server", extras = ["full"], marker = "extra == 'local-speech'", git = "https://github.com/zubtsov/local-speech-server.git" },
     { name = "python-multipart", specifier = ">=0.0.9" },
     { name = "starlette", specifier = ">=0.40" },
     { name = "uvicorn", specifier = ">=0.30" },
 ]
+provides-extras = ["local-speech"]
 
 [package.metadata.requires-dev]
 dev = [

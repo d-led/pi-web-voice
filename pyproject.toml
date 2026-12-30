@@ -17,6 +17,11 @@ dependencies = [
     "uvicorn>=0.30",
 ]
 
+[project.optional-dependencies]
+local-speech = [
+    "local-speech-server[full] @ git+https://github.com/zubtsov/local-speech-server.git",
+]
+
 [project.scripts]
 pi-web-voice = "pi_web_voice.cli:main"
 
