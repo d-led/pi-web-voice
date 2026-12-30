@@ -10,7 +10,6 @@ from typing import Any
 
 from local_speech_server.core.atomic_io import atomic_write_text
 from local_speech_server.core.audio_store import AudioStore
-from local_speech_server.hf_auth import HfModelAccessManager
 from local_speech_server.paths import default_voices_dir
 from local_speech_server.speech import Speaker, Transcriber
 from local_speech_server.speech.http_client import HttpSpeaker, HttpTranscriber
@@ -88,7 +87,6 @@ class VoiceGatewayState:
         sandbox: str = "",
         transcriber: Any | None = None,
         speaker: Any | None = None,
-        hf_auth: HfModelAccessManager | None = None,
         docker_auth: Any | None = None,
     ) -> None:
         self.settings = GatewayIdentity(
@@ -125,7 +123,6 @@ class VoiceGatewayState:
 
         self.audio_store = AudioStore(tts_dir, owns_dir=tts_dir is None)
         self.settings_store = SettingsStore(settings_path)
-        self.hf_auth = hf_auth or HfModelAccessManager()
         self.docker_auth = docker_auth or _NoopDockerAuth()
         self._system_prompt_file = system_prompt_file
         self._system_prompt = ""

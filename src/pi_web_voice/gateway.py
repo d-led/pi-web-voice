@@ -474,7 +474,7 @@ class _PiWebGateway:
         snap = self._bridge.restart()
         return JSONResponse({"bridge": snap.to_dict()})
 
-    # -- Docker & HF auth panels ----------------------------------------
+    # -- Docker auth panel ----------------------------------------------
 
     async def api_docker_auth_status(self, _request: Request) -> Response:
         def _check():
@@ -490,52 +490,6 @@ class _PiWebGateway:
     async def api_docker_auth_login(self, _request: Request) -> Response:
         auth_state = await anyio.to_thread.run_sync(self._state.docker_auth.start_login)
         return JSONResponse(self._docker_auth_payload(auth_state))
-
-    async def api_hf_auth_status(self, _request: Request) -> Response:
-        statuses = await anyio.to_thread.run_sync(self._state.hf_auth.check_all)
-        return JSONResponse(
-            {
-                "ready": all(s.status == "ready" for s in statuses),
-                "html": self._state.hf_auth.format_status_html(statuses),
-                "models": [
-                    {
-                        "repo_id": s.repo_id,
-                        "label": s.label,
-                        "status": s.status,
-                        "message": s.message,
-                        "terms_url": s.terms_url,
-                    }
-                    for s in statuses
-                ],
-            }
-        )
-
-    async def api_hf_auth_token(self, request: Request) -> Response:
-        payload, err = await _read_json_object(request)
-        if err is not None:
-            return err
-        assert payload is not None
-        token = str(payload.get("token") or "")
-        try:
-            statuses = await anyio.to_thread.run_sync(
-                self._state.hf_auth.save_token_and_verify, token
-            )
-        except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
-        all_ready = all(s.status == "ready" for s in statuses)
-        if all_ready and getattr(self._state.speaker, "engine", None) == "neutts-mini":
-            self._state.schedule_tts_preload("neutts-mini")
-        return JSONResponse(
-            {
-                "ready": all_ready,
-                "html": self._state.hf_auth.format_status_html(statuses),
-                "message": (
-                    "Hugging Face access verified! Loading NeuTTS Mini…"
-                    if all_ready
-                    else (statuses[0].message if statuses else "Token saved.")
-                ),
-            }
-        )
 
     # -- System prompt --------------------------------------------------
 
@@ -612,8 +566,6 @@ def create_pi_web_gateway(
         Route("/wk/api/host/sandbox/restart", gw.api_host_sandbox_restart, methods=["POST"]),
         Route("/wk/api/host/auth/docker", gw.api_docker_auth_status, methods=["GET"]),
         Route("/wk/api/host/auth/docker/login", gw.api_docker_auth_login, methods=["POST"]),
-        Route("/wk/api/host/auth/hf", gw.api_hf_auth_status, methods=["GET"]),
-        Route("/wk/api/host/auth/hf/token", gw.api_hf_auth_token, methods=["POST"]),
         Route("/wk/api/host/system-prompt", gw.api_get_system_prompt, methods=["GET"]),
         Route("/wk/api/host/system-prompt", gw.api_put_system_prompt, methods=["PUT"]),
     ]

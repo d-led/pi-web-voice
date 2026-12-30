@@ -586,7 +586,7 @@
     speakEnabled: true,
     voiceChoice: "auto",
     languageChoice: "auto",
-    engineLanguages: ["en", "de"],
+    engineLanguages: ["en", "de", "ru"],
     fallbackLang: "en",
     sttLoaded: false,
     lastAssistantText: "",
@@ -1206,8 +1206,8 @@
 
     if (drawerEls.voicesDirNote && settingsPayload.voices_dir) {
       drawerEls.voicesDirNote.innerHTML =
-        `Extra Piper voices: <code>uv run wilhelm-kuenstlich-download-voices --voices-dir "${escapeHtml(settingsPayload.voices_dir)}"</code>` +
-        ` — restart after adding voices or NeuTTS <code>.wav</code> references.`;
+        `Extra Piper voices: <code>local-speech-download-voices --voices-dir "${escapeHtml(settingsPayload.voices_dir)}"</code>` +
+        ` — restart after adding voices.`;
     }
   }
 
@@ -1563,17 +1563,6 @@
             <button type="button" class="wk-btn primary" id="wk-docker-login">Sign in to Docker (get code)</button>
             <button type="button" class="wk-btn" id="wk-docker-refresh">Refresh login status</button>
           </div>
-          <div class="wk-card" id="wk-hf-auth-card">
-            Verify Hugging Face terms for NeuTTS Mini 1 (<a href="https://huggingface.co/neuphonic/neutts-mini-1" target="_blank" rel="noopener noreferrer">open terms</a> · <a href="https://huggingface.co/settings/tokens" target="_blank" rel="noopener noreferrer">tokens</a>).
-          </div>
-          <div class="wk-field">
-            <label for="wk-hf-token">Hugging Face Read Token</label>
-            <input type="password" id="wk-hf-token" placeholder="hf_..." autocomplete="off" />
-          </div>
-          <div class="wk-btn-row">
-            <button type="button" class="wk-btn primary" id="wk-hf-save">Save token &amp; verify</button>
-            <button type="button" class="wk-btn" id="wk-hf-check">Check model access</button>
-          </div>
           <div class="wk-toast" id="wk-auth-toast"></div>
         </div>
 
@@ -1619,8 +1608,6 @@
       browserCard: drawer.querySelector("#wk-browser-card"),
       browserToast: drawer.querySelector("#wk-browser-toast"),
       dockerCard: drawer.querySelector("#wk-docker-auth-card"),
-      hfCard: drawer.querySelector("#wk-hf-auth-card"),
-      hfToken: drawer.querySelector("#wk-hf-token"),
       authToast: drawer.querySelector("#wk-auth-toast"),
       promptBox: drawer.querySelector("#wk-prompt-box"),
       promptHint: drawer.querySelector("#wk-prompt-hint"),
@@ -1769,39 +1756,6 @@
           renderDockerResp(data);
         } catch (err) {
           drawerEls.authToast.textContent = `Docker login failed: ${err}`;
-        }
-      })
-    );
-
-    const hfCheckBtn = drawer.querySelector("#wk-hf-check");
-    hfCheckBtn.addEventListener("click", () =>
-      void withBusy(hfCheckBtn, async () => {
-        try {
-          const { data } = await apiJson("/wk/api/host/auth/hf", { cache: "no-store" });
-          drawerEls.hfCard.innerHTML = data.html || "";
-          drawerEls.authToast.textContent = data.ready ? "Hugging Face access verified." : "Action needed.";
-        } catch (err) {
-          drawerEls.authToast.textContent = `HF check failed: ${err}`;
-        }
-      })
-    );
-    const hfSaveBtn = drawer.querySelector("#wk-hf-save");
-    hfSaveBtn.addEventListener("click", () =>
-      void withBusy(hfSaveBtn, async () => {
-        try {
-          const { ok, data } = await apiJson("/wk/api/host/auth/hf/token", {
-            method: "POST",
-            body: { token: drawerEls.hfToken.value },
-          });
-          if (!ok) {
-            drawerEls.authToast.textContent = data.error || "Could not save token.";
-            return;
-          }
-          drawerEls.hfToken.value = "";
-          drawerEls.hfCard.innerHTML = data.html || "";
-          drawerEls.authToast.textContent = data.message || "Saved.";
-        } catch (err) {
-          drawerEls.authToast.textContent = `Save failed: ${err}`;
         }
       })
     );

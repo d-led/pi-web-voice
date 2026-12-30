@@ -209,13 +209,13 @@ def test_remote_speaker_missing_engine_modules(tmp_path):
         endpoint = "http://127.0.0.1:7900"
 
         def __init__(self, voices_dir: Path, missing: dict[str, list[str]]) -> None:
-            super().__init__(voices_dir, engine="neutts-mini")
+            super().__init__(voices_dir, engine="kartoffel-nano")
             self._missing = missing
 
         def missing_engine_modules(self, engine: str | None = None) -> list[str]:
             return list(self._missing.get(engine or self.engine, []))
 
-    ready_speaker = _RemoteStubSpeaker(tmp_path, {"neutts-mini": []})
+    ready_speaker = _RemoteStubSpeaker(tmp_path, {"kartoffel-nano": []})
     state = VoiceGatewayState(
         voices_dir=tmp_path,
         tts_dir=tmp_path / "tts",
@@ -226,13 +226,13 @@ def test_remote_speaker_missing_engine_modules(tmp_path):
     app = create_pi_web_gateway(state, bridge, http_client=_mock_upstream_client())
     with TestClient(app) as client:
         status = client.get("/wk/api/status").json()
-        assert status["tts"]["engine"] == "neutts-mini"
+        assert status["tts"]["engine"] == "kartoffel-nano"
         assert status["tts"]["missing_modules"] == []
         assert status["settings"]["missing_engine_modules"] == []
         assert status["settings"]["remote_speech_server"] is True
     state.close()
 
-    missing_speaker = _RemoteStubSpeaker(tmp_path, {"neutts-mini": ["neutts"]})
+    missing_speaker = _RemoteStubSpeaker(tmp_path, {"kartoffel-nano": ["onnxruntime"]})
     state2 = VoiceGatewayState(
         voices_dir=tmp_path,
         tts_dir=tmp_path / "tts2",
@@ -242,9 +242,9 @@ def test_remote_speaker_missing_engine_modules(tmp_path):
     app2 = create_pi_web_gateway(state2, bridge, http_client=_mock_upstream_client())
     with TestClient(app2) as client:
         status2 = client.get("/wk/api/status").json()
-        assert status2["tts"]["missing_modules"] == ["neutts"]
-        assert status2["settings"]["missing_engine_modules"] == ["neutts"]
-        note = state2.set_tts_engine("neutts-mini", preload=False)
-        assert "local-speech-server[neutts-tts]" in note
+        assert status2["tts"]["missing_modules"] == ["onnxruntime"]
+        assert status2["settings"]["missing_engine_modules"] == ["onnxruntime"]
+        note = state2.set_tts_engine("kartoffel-nano", preload=False)
+        assert "local-speech-server[kartoffel-tts]" in note
         assert "uv sync --extra" not in note
     state2.close()
