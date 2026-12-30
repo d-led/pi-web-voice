@@ -5,6 +5,23 @@
 
   const DOCK_POS_STORAGE_KEY = "wk_dock_position_v1";
   const DOCK_COLLAPSED_KEY = "wk_dock_collapsed_v1";
+  const CONTINUOUS_MODE_KEY = "wk_continuous_mode_v1";
+
+  function readContinuousPref() {
+    try {
+      return window.sessionStorage?.getItem(CONTINUOUS_MODE_KEY) === "1";
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function saveContinuousPref(enabled) {
+    try {
+      if (!window.sessionStorage) return;
+      if (enabled) window.sessionStorage.setItem(CONTINUOUS_MODE_KEY, "1");
+      else window.sessionStorage.removeItem(CONTINUOUS_MODE_KEY);
+    } catch (e) {}
+  }
 
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
@@ -349,6 +366,7 @@
       this._preRollStream = null;
       this._buf = null;
       this._timer = null;
+      this._resumeHandler = null;
       this._resetTracking(0);
     }
 
@@ -452,13 +470,39 @@
       this._resetTracking(performance.now());
       this._active = true;
       this._timer = window.setInterval(() => this._tick(), VAD_CFG.TICK_MS);
+      this._attachResumeListener(ctx);
       this._onStatus("Continuous listening on");
       return true;
+    }
+
+    _attachResumeListener(ctx) {
+      this._clearResumeListener();
+      if (ctx?.state !== "suspended" || typeof ctx.resume !== "function") return;
+      const resume = () => {
+        if (!this._active || this._ctx !== ctx || ctx.state !== "suspended") {
+          this._clearResumeListener();
+          return;
+        }
+        ctx.resume().catch(() => {}).finally(() => {
+          if (ctx.state !== "suspended") this._clearResumeListener();
+        });
+      };
+      this._resumeHandler = resume;
+      window.addEventListener?.("pointerdown", resume);
+      window.addEventListener?.("keydown", resume);
+    }
+
+    _clearResumeListener() {
+      if (!this._resumeHandler) return;
+      window.removeEventListener?.("pointerdown", this._resumeHandler);
+      window.removeEventListener?.("keydown", this._resumeHandler);
+      this._resumeHandler = null;
     }
 
     stop() {
       if (!this._active) return;
       this._active = false;
+      this._clearResumeListener();
       if (this._timer !== null) {
         window.clearInterval(this._timer);
         this._timer = null;
@@ -1045,6 +1089,7 @@
   }
 
   async function startNewSessionInPiWeb(firstPrompt) {
+    if (vad.active) saveContinuousPref(true);
     ttsQueue.clear();
     vad.onSessionChanged();
     const cwd = await resolveActiveCwd();
@@ -1437,9 +1482,21 @@
     }
   }
 
+  async function restoreContinuousIfEnabled() {
+    if (!readContinuousPref() || vad.active) return false;
+    const started = await vad.start();
+    updateDockButtons();
+    return started;
+  }
+
   async function toggleContinuous() {
-    if (vad.active) vad.stop();
-    else await vad.start();
+    if (vad.active) {
+      saveContinuousPref(false);
+      vad.stop();
+    } else {
+      const started = await vad.start();
+      saveContinuousPref(started);
+    }
     updateDockButtons();
   }
 
@@ -2190,11 +2247,17 @@
       ttsQueue.clear();
     });
 
+    window.addEventListener("pageshow", (evt) => {
+      if (evt?.persisted) void restoreContinuousIfEnabled();
+    });
+
     window.__wkHostExtension = {
       startRecording,
       stopRecording,
       abortActiveReply,
       toggleContinuous,
+      restoreContinuousIfEnabled,
+      startNewSessionInPiWeb,
       replayLastAssistantReply,
       refreshHostStatus,
       findComposerTextarea,
@@ -2208,12 +2271,14 @@
       submitPromptToPiWeb,
       handleAgentEvent,
       state,
+      vad,
       ttsQueue,
       SentenceSplitter,
       ContinuousVad,
     };
 
     void refreshHostStatus();
+    void restoreContinuousIfEnabled();
   }
 
   if (document.readyState === "loading") {

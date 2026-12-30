@@ -224,7 +224,45 @@ const sandbox = {
 };
 sandbox.window = sandbox;
 sandbox.localStorage = { getItem: () => null, setItem: () => {} };
-sandbox.location = { assign: () => {}, reload: () => {} };
+const sessionStore = new Map();
+sandbox.sessionStorage = {
+  getItem: (k) => (sessionStore.has(k) ? sessionStore.get(k) : null),
+  setItem: (k, v) => sessionStore.set(k, String(v)),
+  removeItem: (k) => sessionStore.delete(k),
+};
+const windowListeners = new Map();
+sandbox.addEventListener = (type, fn) => {
+  if (!windowListeners.has(type)) windowListeners.set(type, []);
+  windowListeners.get(type).push(fn);
+};
+sandbox.removeEventListener = (type, fn) => {
+  const list = windowListeners.get(type);
+  if (!list) return;
+  const idx = list.indexOf(fn);
+  if (idx !== -1) list.splice(idx, 1);
+};
+let lastAssignedUrl = null;
+sandbox.location = {
+  assign: (url) => { lastAssignedUrl = url; },
+  reload: () => {},
+};
+let audioCtxState = "running";
+let audioCtxResumes = 0;
+sandbox.navigator.mediaDevices = {
+  getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }),
+};
+sandbox.AudioContext = class FakeAudioContext {
+  constructor() { this.state = audioCtxState; }
+  createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+  createAnalyser() {
+    return { fftSize: 1024, smoothingTimeConstant: 0, getFloatTimeDomainData() {} };
+  }
+  async resume() {
+    audioCtxResumes += 1;
+    if (audioCtxState === "running") this.state = "running";
+  }
+  close() {}
+};
 
 vm.createContext(sandbox);
 vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
@@ -387,6 +425,68 @@ vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
   sideChatTextarea.parentElement = body;
   assert.equal(ext.findComposerTextarea(), textarea);
   body.children.shift();
+
+  // 10. Continuous mode persists across new-session navigation & pagehide, and clears on explicit toggle off.
+  assert.equal(ext.vad.active, false);
+  await ext.toggleContinuous();
+  assert.equal(ext.vad.active, true);
+  assert.equal(sessionStore.get("wk_continuous_mode_v1"), "1");
+
+  // Starting a new session navigates and keeps the preference enabled.
+  ext.state.activeSessionCwd = "/workspace";
+  lastAssignedUrl = null;
+  const startedNew = await ext.startNewSessionInPiWeb("");
+  assert.equal(startedNew, true);
+  assert.equal(lastAssignedUrl, "/?cwd=%2Fworkspace");
+  assert.equal(sessionStore.get("wk_continuous_mode_v1"), "1");
+
+  // pagehide stops the active audio stream without clearing sessionStorage.
+  for (const fn of windowListeners.get("pagehide") || []) fn({});
+  assert.equal(ext.vad.active, false);
+  assert.equal(sessionStore.get("wk_continuous_mode_v1"), "1");
+
+  // Fresh page load with wk_continuous_mode_v1=1 automatically restores continuous mode on buildUi().
+  const reloadSandbox = { ...sandbox };
+  reloadSandbox.window = reloadSandbox;
+  reloadSandbox.__wkExtensionLoaded = false;
+  audioCtxState = "suspended";
+  audioCtxResumes = 0;
+  const reloadListeners = new Map();
+  reloadSandbox.addEventListener = (type, fn) => {
+    if (!reloadListeners.has(type)) reloadListeners.set(type, []);
+    reloadListeners.get(type).push(fn);
+  };
+  reloadSandbox.removeEventListener = (type, fn) => {
+    const list = reloadListeners.get(type);
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx !== -1) list.splice(idx, 1);
+  };
+  vm.createContext(reloadSandbox);
+  vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), reloadSandbox);
+  await new Promise((r) => setTimeout(r, 20));
+  const ext2 = reloadSandbox.__wkHostExtension;
+  assert.equal(ext2.vad.active, true, "Continuous mode should auto-restore on new session page load");
+  assert.equal(audioCtxResumes, 1, "Suspended AudioContext should attempt immediate resume");
+
+  // When AudioContext remains suspended after load, a user gesture resumes it and clears the listener.
+  audioCtxState = "running";
+  for (const fn of [...(reloadListeners.get("pointerdown") || [])]) fn({});
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(audioCtxResumes, 2, "Gesture listener should resume suspended AudioContext");
+  assert.equal((reloadListeners.get("pointerdown") || []).length, 0, "Resume listener should detach after resume");
+
+  // bfcache pageshow also restores continuous mode when still enabled.
+  for (const fn of reloadListeners.get("pagehide") || []) fn({});
+  assert.equal(ext2.vad.active, false);
+  for (const fn of reloadListeners.get("pageshow") || []) fn({ persisted: true });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(ext2.vad.active, true, "bfcache restore should re-enable continuous mode");
+
+  // Explicitly toggling continuous mode OFF clears the preference.
+  await ext2.toggleContinuous();
+  assert.equal(ext2.vad.active, false);
+  assert.equal(sessionStore.has("wk_continuous_mode_v1"), false);
 
   console.log("JS_EXTENSION_TESTS_OK");
 })().catch((err) => {
