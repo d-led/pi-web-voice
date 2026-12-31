@@ -149,7 +149,7 @@ button.wk-msg-replay-btn.wk-replaying {
   color: var(--accent, var(--wk-accent));
 }
 
-/* Inline Talk / Stop & send button mounted inside Pi Web's chat composer row */
+/* Inline Talk / Cancel cluster mounted inside Pi Web's chat composer row */
 #wk-composer-voice {
   display: inline-flex;
   align-items: center;
@@ -210,6 +210,20 @@ button.wk-msg-replay-btn.wk-replaying {
 
 #wk-composer-voice .wk-mic-icon {
   flex-shrink: 0;
+}
+
+/* Armed Pi Web Send / Steer / Follow-up buttons while voice recording or transcribing */
+button.wk-send-armed.wk-recording {
+  background: var(--wk-rec) !important;
+  color: #ffffff !important;
+  border-color: transparent !important;
+  box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.25) !important;
+}
+
+button.wk-send-armed.wk-transcribing {
+  opacity: 0.78 !important;
+  cursor: wait !important;
+  box-shadow: 0 0 0 2px rgba(217, 119, 6, 0.35) !important;
 }
 
 #wk-drawer-backdrop {

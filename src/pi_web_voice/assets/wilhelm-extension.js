@@ -655,6 +655,8 @@
     mediaChunks: [],
     mediaStream: null,
     recordingCancelled: false,
+    pendingBargeInMode: null,
+    programmaticSubmit: false,
     dictationGen: 0,
     dictation: null,
     dockerPollTimer: null,
@@ -1099,16 +1101,17 @@
   const FOLLOWUP_LABEL_RE = /follow[- ]?up|в\s*очередь|後續|后续|متابعة|대기열/i;
   const STOP_LABEL_RE = /\bstop\b|стоп|停止|إيقاف|중지/i;
 
-  function findComposerButtons(textarea) {
+  function findComposerButtons(textarea, { includeDisabled = false } = {}) {
     const containers = [
       textarea.closest(".chat-composer-row"),
       textarea.parentElement,
       textarea.parentElement?.parentElement,
     ].filter((el, idx, arr) => Boolean(el) && arr.indexOf(el) === idx);
 
+    const btnSel = includeDisabled ? "button" : "button:not([disabled])";
     let buttons = [];
     for (const container of containers) {
-      const found = [...container.querySelectorAll("button:not([disabled])")].filter(
+      const found = [...container.querySelectorAll(btnSel)].filter(
         (btn) => !btn.closest("#wk-host-drawer") && !btn.closest("#wk-composer-voice")
       );
       if (found.length) {
@@ -1118,8 +1121,17 @@
     }
     if (!buttons.length) return { sendBtn: null, steerBtn: null, followUpBtn: null };
 
-    const labelOf = (btn) =>
-      `${btn.getAttribute("aria-label") || ""} ${btn.getAttribute("title") || ""} ${btn.textContent || ""}`.trim();
+    const labelOf = (btn) => {
+      const aria =
+        btn.getAttribute("data-wk-orig-aria-label") !== null
+          ? btn.getAttribute("data-wk-orig-aria-label")
+          : btn.getAttribute("aria-label") || "";
+      const title =
+        btn.getAttribute("data-wk-orig-title") !== null
+          ? btn.getAttribute("data-wk-orig-title")
+          : btn.getAttribute("title") || "";
+      return `${aria} ${title} ${btn.textContent || ""}`.trim();
+    };
 
     let followUpBtn =
       buttons.find((btn) => (btn.getAttribute("aria-keyshortcuts") || "").includes("Alt+Enter")) ||
@@ -1139,7 +1151,9 @@
         const lbl = labelOf(btn);
         return SEND_LABEL_RE.test(lbl) && !STOP_LABEL_RE.test(lbl);
       }) ||
-      textarea.closest("form")?.querySelector('button[type="submit"]:not([disabled])') ||
+      textarea
+        .closest("form")
+        ?.querySelector(includeDisabled ? 'button[type="submit"]' : 'button[type="submit"]:not([disabled])') ||
       null;
 
     return { sendBtn, steerBtn, followUpBtn };
@@ -1234,8 +1248,13 @@
   }
 
   function clickOrEnter(textarea, btn, { altKey = false, status = "" } = {}) {
-    if (btn) btn.click();
-    else dispatchComposerEnter(textarea, { altKey });
+    state.programmaticSubmit = true;
+    try {
+      if (btn) btn.click();
+      else dispatchComposerEnter(textarea, { altKey });
+    } finally {
+      state.programmaticSubmit = false;
+    }
     if (status) setStatus(status);
     return true;
   }
@@ -1393,6 +1412,7 @@
     }
     ttsQueue.mute();
     state.recordingCancelled = false;
+    state.pendingBargeInMode = null;
 
     let stream = null;
     let usedPreRoll = false;
@@ -1446,11 +1466,13 @@
 
     recorder.onstop = async () => {
       const wasCancelled = state.recordingCancelled;
+      const pendingBargeInMode = state.pendingBargeInMode;
       const chunks = state.mediaChunks.slice();
       state.mediaChunks = [];
       state.recording = false;
       state.recordingUsesPreRoll = false;
       state.mediaRecorder = null;
+      state.pendingBargeInMode = null;
       stopDictationPolling(dictationSession);
       if (state.dictation === dictationSession) state.dictation = null;
       if (state.mediaStream) {
@@ -1459,23 +1481,27 @@
         } catch (e) {}
         state.mediaStream = null;
       }
-      updateDockButtons();
 
       if (wasCancelled) {
         revertDictationSession(dictationSession);
+        updateDockButtons();
         setStatus("Recording cancelled");
         ttsQueue.unmute();
         return;
       }
       if (!chunks.length) {
         revertDictationSession(dictationSession);
+        updateDockButtons();
         setStatus("Nothing recorded");
         ttsQueue.unmute();
         return;
       }
+      state.transcribing = true;
+      updateDockButtons();
       await transcribeAndSend(
         new Blob(chunks, { type: mimeType || "audio/webm" }),
-        dictationSession
+        dictationSession,
+        { bargeInMode: pendingBargeInMode }
       );
     };
 
@@ -1483,9 +1509,10 @@
     return true;
   }
 
-  function stopRecording({ cancel = false } = {}) {
+  function stopRecording({ cancel = false, bargeInMode = null } = {}) {
     if (!state.recording || !state.mediaRecorder) return false;
     state.recordingCancelled = cancel;
+    state.pendingBargeInMode = cancel ? null : bargeInMode;
     if (state.dictation) stopDictationPolling(state.dictation);
     vad.onManualStop();
     try {
@@ -1494,8 +1521,9 @@
     return true;
   }
 
-  async function transcribeAndSend(blob, dictationSession = null) {
+  async function transcribeAndSend(blob, dictationSession = null, { bargeInMode = null } = {}) {
     state.transcribing = true;
+    updateDockButtons();
     setStatus("Transcribing locally…");
     const startedAt = performance.now();
     let checkingStatus = false;
@@ -1564,7 +1592,7 @@
       }
 
       const ok = await submitPromptToPiWeb(data.prompt_text || data.text, {
-        bargeInMode: state.bargeInMode,
+        bargeInMode: bargeInMode || state.bargeInMode,
         dictationSession,
       });
       if (data.notes?.length) setStatus(data.notes[0]);
@@ -1572,6 +1600,7 @@
       else if (!state.isStreaming) setStatus("Sent to Pi");
     } finally {
       state.transcribing = false;
+      updateDockButtons();
     }
   }
 
@@ -1630,6 +1659,105 @@
   let topContEls = {};
   let bottomSpeakEls = {};
   let composerVoiceEls = {};
+  const armedComposerButtons = new Set();
+
+  function removeElAttr(el, name) {
+    if (typeof el.removeAttribute === "function") el.removeAttribute(name);
+    else if (el.attrs) delete el.attrs[name];
+  }
+
+  function restoreComposerButton(btn, textarea) {
+    btn.classList.remove("wk-send-armed", "wk-recording", "wk-transcribing");
+    removeElAttr(btn, "data-wk-send-armed");
+    removeElAttr(btn, "aria-busy");
+    if (btn.getAttribute("data-wk-orig-title") !== null) {
+      const origTitle = btn.getAttribute("data-wk-orig-title");
+      if (origTitle) btn.setAttribute("title", origTitle);
+      else removeElAttr(btn, "title");
+      removeElAttr(btn, "data-wk-orig-title");
+    }
+    if (btn.getAttribute("data-wk-orig-aria-label") !== null) {
+      const origLabel = btn.getAttribute("data-wk-orig-aria-label");
+      if (origLabel) btn.setAttribute("aria-label", origLabel);
+      else removeElAttr(btn, "aria-label");
+      removeElAttr(btn, "data-wk-orig-aria-label");
+    }
+    if (btn.getAttribute("data-wk-unlocked-disabled") === "1") {
+      removeElAttr(btn, "data-wk-unlocked-disabled");
+      if (!String(textarea?.value || "").trim()) {
+        btn.disabled = true;
+      }
+    }
+  }
+
+  function syncComposerSendButtonState() {
+    const textarea =
+      (state.dictation && resolveSessionTextarea(state.dictation)) || findComposerTextarea();
+    if (!state.recording && !state.transcribing) {
+      for (const btn of armedComposerButtons) {
+        restoreComposerButton(btn, textarea);
+      }
+      armedComposerButtons.clear();
+      return;
+    }
+    if (!textarea) return;
+
+    const { sendBtn, steerBtn, followUpBtn } = findComposerButtons(textarea, {
+      includeDisabled: true,
+    });
+    const streamingUi = state.isStreaming || Boolean(steerBtn) || Boolean(followUpBtn);
+    const primaryBtn = streamingUi
+      ? state.bargeInMode === "followup"
+        ? followUpBtn || steerBtn
+        : steerBtn || followUpBtn
+      : sendBtn;
+
+    const targets = [];
+    for (const [btn, kind] of [
+      [sendBtn, "send"],
+      [steerBtn, "steer"],
+      [followUpBtn, "followup"],
+    ]) {
+      if (btn && !targets.some((t) => t.btn === btn)) targets.push({ btn, kind });
+    }
+
+    const activeSet = new Set(targets.map((t) => t.btn));
+    for (const prev of [...armedComposerButtons]) {
+      if (!activeSet.has(prev)) {
+        restoreComposerButton(prev, textarea);
+        armedComposerButtons.delete(prev);
+      }
+    }
+
+    for (const { btn, kind } of targets) {
+      if (btn.getAttribute("data-wk-orig-title") === null) {
+        btn.setAttribute("data-wk-orig-title", btn.getAttribute("title") || "");
+      }
+      if (btn.getAttribute("data-wk-orig-aria-label") === null) {
+        btn.setAttribute("data-wk-orig-aria-label", btn.getAttribute("aria-label") || "");
+      }
+      btn.setAttribute("data-wk-send-armed", "1");
+      btn.classList.add("wk-send-armed");
+      if (state.recording) {
+        btn.classList.remove("wk-transcribing");
+        removeElAttr(btn, "aria-busy");
+        if (btn === primaryBtn) btn.classList.add("wk-recording");
+        else btn.classList.remove("wk-recording");
+        const verb = kind === "steer" ? "steer" : kind === "followup" ? "queue follow-up" : "send";
+        btn.setAttribute("title", `Finish recording and ${verb} (Ctrl+Space)`);
+        if (btn.disabled) {
+          btn.disabled = false;
+          btn.setAttribute("data-wk-unlocked-disabled", "1");
+        }
+      } else {
+        btn.classList.remove("wk-recording");
+        btn.classList.add("wk-transcribing");
+        btn.setAttribute("aria-busy", "true");
+        btn.setAttribute("title", "Transcribing speech before sending…");
+      }
+      armedComposerButtons.add(btn);
+    }
+  }
   let drawerEls = {};
   let composerObserver = null;
   let lastStatusText = "Ready";
@@ -2005,20 +2133,26 @@
     ensureBottomSpeakButton();
     renderBottomSpeakButton();
     syncReplayButtonsState();
+    syncComposerSendButtonState();
     if (composerVoiceEls.talkBtn) {
       const labelEl = composerVoiceEls.talkLabel;
+      if (labelEl) labelEl.textContent = "Talk";
+      else composerVoiceEls.talkBtn.textContent = "Talk";
+      composerVoiceEls.talkBtn.className = "wk-composer-btn wk-primary";
+      composerVoiceEls.talkBtn.setAttribute("aria-label", "Talk");
       if (state.recording) {
-        if (labelEl) labelEl.textContent = "Stop & send";
-        else composerVoiceEls.talkBtn.textContent = "Stop & send";
-        composerVoiceEls.talkBtn.className = "wk-composer-btn wk-recording";
-        composerVoiceEls.talkBtn.setAttribute("aria-label", "Stop and send voice");
-        composerVoiceEls.talkBtn.title = "Stop recording and send (Ctrl+Space)";
+        composerVoiceEls.talkBtn.style.display = "none";
+        composerVoiceEls.talkBtn.disabled = false;
+        composerVoiceEls.talkBtn.title = "Record voice (Ctrl+Space)";
         if (composerVoiceEls.cancelBtn) composerVoiceEls.cancelBtn.style.display = "inline-flex";
+      } else if (state.transcribing) {
+        composerVoiceEls.talkBtn.style.display = "inline-flex";
+        composerVoiceEls.talkBtn.disabled = true;
+        composerVoiceEls.talkBtn.title = "Transcribing speech before sending…";
+        if (composerVoiceEls.cancelBtn) composerVoiceEls.cancelBtn.style.display = "none";
       } else {
-        if (labelEl) labelEl.textContent = "Talk";
-        else composerVoiceEls.talkBtn.textContent = "Talk";
-        composerVoiceEls.talkBtn.className = "wk-composer-btn wk-primary";
-        composerVoiceEls.talkBtn.setAttribute("aria-label", "Talk");
+        composerVoiceEls.talkBtn.style.display = "inline-flex";
+        composerVoiceEls.talkBtn.disabled = false;
         composerVoiceEls.talkBtn.title = "Record voice (Ctrl+Space)";
         if (composerVoiceEls.cancelBtn) composerVoiceEls.cancelBtn.style.display = "none";
       }
@@ -2328,6 +2462,7 @@
           ensureTopHostButton();
           ensureBottomSpeakButton();
           ensureMessageReplayButtons();
+          if (state.recording || state.transcribing) syncComposerSendButtonState();
         };
         if (typeof window.requestAnimationFrame === "function") {
           window.requestAnimationFrame(run);
@@ -2346,7 +2481,17 @@
         const needBottomSpeak =
           !bottomSpeakBtn.isConnected ||
           !isCompletionSoundButton(bottomSpeakBtn.previousElementSibling);
-        if (needComposer || needTopHost || needBottomSpeak || hasUnmountedCopyMessageButton()) {
+        let needSendArm = false;
+        if (state.recording || state.transcribing) {
+          const ta = (state.dictation && resolveSessionTextarea(state.dictation)) || findComposerTextarea();
+          if (ta) {
+            const { sendBtn, steerBtn, followUpBtn } = findComposerButtons(ta, { includeDisabled: true });
+            needSendArm = [sendBtn, steerBtn, followUpBtn].some(
+              (b) => b && b.getAttribute("data-wk-send-armed") !== "1"
+            );
+          }
+        }
+        if (needComposer || needTopHost || needBottomSpeak || needSendArm || hasUnmountedCopyMessageButton()) {
           scheduleMount();
         }
       });
@@ -2433,7 +2578,7 @@
           <div class="wk-card">
             <strong>Keyboard shortcuts &amp; voice commands</strong>
             <div class="wk-shortcuts" style="margin-top:8px">
-              <kbd>Ctrl+Space</kbd><span>Talk / Stop &amp; send</span>
+              <kbd>Ctrl+Space</kbd><span>Start / stop &amp; send voice</span>
               <kbd>Esc</kbd><span>Cancel active recording</span>
               <kbd>Alt+S</kbd><span>Stop active reply &amp; speech</span>
               <kbd>Alt+C</kbd><span>Toggle Continuous VAD mode</span>
@@ -2568,8 +2713,7 @@
     };
 
     composerVoiceEls.talkBtn.addEventListener("click", () => {
-      if (state.recording) stopRecording({ cancel: false });
-      else void startRecording({ fromContinuous: false });
+      if (!state.recording && !state.transcribing) void startRecording({ fromContinuous: false });
     });
     composerVoiceEls.cancelBtn.addEventListener("click", () => stopRecording({ cancel: true }));
     topContEls.btn.addEventListener("click", () => void toggleContinuous());
@@ -2701,19 +2845,94 @@
       })
     );
 
+    // Intercept composer Send / Steer / Follow-up clicks & Enter/submit while recording or
+    // transcribing so laggy partial text is never sent immediately before final STT completes.
+    document.addEventListener(
+      "click",
+      (evt) => {
+        if (state.programmaticSubmit) return;
+        if (!state.recording && !state.transcribing) return;
+        const target = evt.target;
+        const btn = typeof target?.closest === "function" ? target.closest("button") : null;
+        if (!btn) return;
+        if (btn.closest("#wk-host-drawer") || btn.closest("#wk-composer-voice")) return;
+
+        const textarea =
+          (state.dictation && resolveSessionTextarea(state.dictation)) || findComposerTextarea();
+        if (!textarea) return;
+        const { sendBtn, steerBtn, followUpBtn } = findComposerButtons(textarea, {
+          includeDisabled: true,
+        });
+
+        let overrideBargeIn = null;
+        if (btn === sendBtn) {
+          overrideBargeIn = null;
+        } else if (btn === steerBtn) {
+          overrideBargeIn = "steer";
+        } else if (btn === followUpBtn) {
+          overrideBargeIn = "followup";
+        } else {
+          return;
+        }
+
+        evt.preventDefault();
+        evt.stopPropagation();
+        if (typeof evt.stopImmediatePropagation === "function") evt.stopImmediatePropagation();
+
+        if (state.recording) {
+          stopRecording({ cancel: false, bargeInMode: overrideBargeIn });
+        }
+      },
+      true
+    );
+
+    document.addEventListener(
+      "submit",
+      (evt) => {
+        if (state.programmaticSubmit) return;
+        if (!state.recording && !state.transcribing) return;
+        const textarea =
+          (state.dictation && resolveSessionTextarea(state.dictation)) || findComposerTextarea();
+        if (!textarea) return;
+        const form = textarea.closest("form");
+        if (!form || evt.target !== form) return;
+        evt.preventDefault();
+        evt.stopPropagation();
+        if (typeof evt.stopImmediatePropagation === "function") evt.stopImmediatePropagation();
+        if (state.recording) stopRecording({ cancel: false });
+      },
+      true
+    );
+
     // Global keyboard shortcuts & typed-message barge-in
     document.addEventListener(
       "keydown",
       (evt) => {
+        if (state.programmaticSubmit) return;
         if (
           evt.key === "Enter" &&
           !evt.shiftKey &&
           !evt.isComposing &&
           evt.target?.tagName === "TEXTAREA" &&
-          !evt.target.closest("#wk-host-drawer") &&
-          String(evt.target.value || "").trim()
+          !evt.target.closest("#wk-host-drawer")
         ) {
-          ttsQueue.clear();
+          const composerTextarea =
+            (state.dictation && resolveSessionTextarea(state.dictation)) || findComposerTextarea();
+          if ((state.recording || state.transcribing) && evt.target === composerTextarea) {
+            evt.preventDefault();
+            evt.stopPropagation();
+            if (typeof evt.stopImmediatePropagation === "function") evt.stopImmediatePropagation();
+            if (state.recording) {
+              stopRecording({
+                cancel: false,
+                bargeInMode: evt.altKey ? "followup" : null,
+              });
+            }
+            return;
+          }
+          if (String(evt.target.value || "").trim()) {
+            ttsQueue.clear();
+          }
         }
       },
       true
@@ -2788,6 +3007,7 @@
       ensureMessageReplayButtons,
       refreshHostStatus,
       ensureComposerVoiceButtons,
+      syncComposerSendButtonState,
       ensureTopHostButton,
       ensureBottomSpeakButton,
       findComposerTextarea,

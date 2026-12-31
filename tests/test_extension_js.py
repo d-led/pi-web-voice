@@ -106,16 +106,36 @@ class FakeEl {
   }
   getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
   setAttribute(k, v) { this.attrs[k] = String(v); if (k === "id") this.id = String(v); }
+  removeAttribute(k) { delete this.attrs[k]; if (k === "id") this.id = ""; }
   addEventListener(type, fn) {
     if (!this.listeners.has(type)) this.listeners.set(type, []);
     this.listeners.get(type).push(fn);
   }
   dispatchEvent(evt) {
-    for (const fn of this.listeners.get(evt.type) || []) fn(evt);
-    return true;
+    const e = {
+      ...evt,
+      target: evt.target || this,
+      defaultPrevented: false,
+      _stopped: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() { this._stopped = true; },
+      stopImmediatePropagation() { this._stopped = true; },
+    };
+    if (evt.type === "click" || evt.type === "keydown" || evt.type === "submit") {
+      for (const fn of docCaptureListeners.get(evt.type) || []) {
+        fn(e);
+        if (e._stopped) return !e.defaultPrevented;
+      }
+    }
+    for (const fn of this.listeners.get(evt.type) || []) {
+      fn(e);
+      if (e._stopped) break;
+    }
+    return !e.defaultPrevented;
   }
   focus() { this._focused = true; }
   click() {
+    if (this.disabled) return;
     this.clicked += 1;
     this.dispatchEvent({ type: "click" });
   }
@@ -125,6 +145,7 @@ class FakeEl {
     while (cur) {
       if (sel.startsWith("#") && cur.id === sel.slice(1)) return cur;
       if (sel.startsWith(".") && cur.classList.contains(sel.slice(1))) return cur;
+      if (sel === "button" && cur.tagName === "BUTTON") return cur;
       if (sel === "form" && cur.tagName === "FORM") return cur;
       if (sel === "fieldset" && cur.tagName === "FIELDSET") return cur;
       if (sel === "details" && cur.tagName === "DETAILS") return cur;
@@ -258,7 +279,9 @@ function makeComposerMode(mode) {
   return { stopBtn, steerBtn, followUpBtn };
 }
 
+const docCaptureListeners = new Map();
 const fetchCalls = [];
+let nextFinalSttResolver = null;
 const sandbox = {
   console,
   setTimeout,
@@ -293,6 +316,11 @@ const sandbox = {
         json: async () => ({ text: "streaming live words", display_text: "streaming live words", partial: true }),
       };
     }
+    if (url === "/wk/api/stt/transcribe" && nextFinalSttResolver) {
+      const fn = nextFinalSttResolver;
+      nextFinalSttResolver = null;
+      return fn(init);
+    }
     if (url === "/wk/api/tts/compress") {
       const reqBody = JSON.parse(init?.body || "{}");
       return {
@@ -321,7 +349,12 @@ const sandbox = {
     },
     querySelector: (sel) => body.querySelector(sel),
     querySelectorAll: (sel) => body.querySelectorAll(sel),
-    addEventListener: () => {},
+    addEventListener: (type, fn, capture) => {
+      if (capture) {
+        if (!docCaptureListeners.has(type)) docCaptureListeners.set(type, []);
+        docCaptureListeners.get(type).push(fn);
+      }
+    },
   },
   window: null,
 };
@@ -598,10 +631,15 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
   assert.equal(ext2.vad.active, false);
   assert.equal(sessionStore.has("wk_continuous_mode_v1"), false);
 
-  // 11. Talk / Stop & send button is mounted inside .chat-composer-row (no floating voice dock),
-  //     and findComposerButtons never confuses it with Pi Web's built-in Send or Stop buttons.
+  // 11. Talk button is mounted inside .chat-composer-row (no floating voice dock, no redundant
+  //     "Stop & send" button), and clicking Send while recording stops recording, waits for final
+  //     STT transcription (despite lag), and only then submits the complete transcript.
   assert.equal(body.querySelector("#wk-voice-dock"), null, "Floating voice dock must be removed completely");
-  makeComposerMode("idle");
+  const { sendBtn: idleSendBtn } = makeComposerMode("idle");
+  textarea.value = "";
+  idleSendBtn.disabled = true; // Pi Web disables Send when textarea is empty
+  composerAttachments = ["voice-note.png"];
+  submissions = [];
   assert.equal(ext.ensureComposerVoiceButtons(), true);
   const composerVoice = row.querySelector("#wk-composer-voice");
   assert.ok(composerVoice, "Inline composer voice cluster must be mounted inside .chat-composer-row");
@@ -609,13 +647,166 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
   const inlineCancel = composerVoice.querySelector("#wk-composer-cancel");
   assert.ok(inlineTalk, "Inline Talk button must exist");
   assert.ok(inlineCancel, "Inline Cancel button must exist");
-  // Simulate recording state ("Stop & send") and ensure findComposerButtons still picks built-in Send.
-  inlineTalk.setAttribute("aria-label", "Stop and send voice");
-  inlineTalk.textContent = "Stop & send";
-  const detectedButtons = ext.findComposerButtons(textarea);
-  assert.ok(detectedButtons.sendBtn, "Built-in Send button must still be found");
+  assert.equal(inlineTalk.children[0].textContent, "Talk");
+  assert.equal(inlineCancel.style.display, "none");
+
+  const detectedButtons = ext.findComposerButtons(textarea, { includeDisabled: true });
+  assert.equal(detectedButtons.sendBtn, idleSendBtn, "Built-in Send button must be found");
   assert.notEqual(detectedButtons.sendBtn, inlineTalk, "Inline Talk button must never be mistaken for Send");
   assert.notEqual(detectedButtons.sendBtn, inlineCancel, "Inline Cancel button must never be mistaken for Send");
+
+  // Fake MediaRecorder that emits one audio chunk when stopped.
+  class FakeMediaRecorder {
+    static isTypeSupported() { return true; }
+    constructor() { this.state = "inactive"; this.ondataavailable = null; this.onstop = null; }
+    start() { this.state = "recording"; }
+    stop() {
+      this.state = "inactive";
+      if (this.ondataavailable) this.ondataavailable({ data: { size: 4, bytes: new Uint8Array([1, 2, 3, 4]) } });
+      if (this.onstop) void this.onstop();
+    }
+  }
+  sandbox.MediaRecorder = FakeMediaRecorder;
+  reloadSandbox.MediaRecorder = FakeMediaRecorder;
+
+  // Prepare a delayed final STT response to simulate speech recognition lag.
+  let resolveStt = null;
+  nextFinalSttResolver = () =>
+    new Promise((resolve) => {
+      resolveStt = () =>
+        resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            text: "complete recognized sentence",
+            prompt_text: "complete recognized sentence",
+          }),
+        });
+    });
+
+  // Start recording via Talk button.
+  inlineTalk.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(ext.state.recording, true, "Clicking Talk starts recording");
+  assert.equal(inlineTalk.style.display, "none", "No redundant Stop & send button should be shown while recording");
+  assert.equal(inlineCancel.style.display, "inline-flex", "Cancel button should be shown while recording");
+  assert.equal(idleSendBtn.disabled, false, "Send button must be unlocked while recording even if input is empty");
+  assert.equal(idleSendBtn.classList.contains("wk-send-armed"), true, "Send button must be armed while recording");
+  assert.equal(idleSendBtn.classList.contains("wk-recording"), true, "Send button shows active recording state");
+  assert.equal(idleSendBtn.getAttribute("title"), "Finish recording and send (Ctrl+Space)");
+
+  // Simulate laggy partial transcript already sitting in the textarea.
+  ext.applyDictationToComposer(ext.state.dictation, "complete");
+  assert.equal(textarea.value, "complete");
+
+  // Clicking Send MUST NOT immediately send the partial text "complete"; it must stop recording & wait for STT.
+  idleSendBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(submissions, [], "Send must NOT immediately send laggy partial text before STT finishes");
+  assert.equal(ext.state.recording, false, "Recording stops after clicking Send");
+  assert.equal(ext.state.transcribing, true, "Extension waits for final STT before submitting");
+  assert.equal(idleSendBtn.classList.contains("wk-transcribing"), true, "Send shows waiting/transcribing state");
+  assert.equal(idleSendBtn.getAttribute("aria-busy"), "true");
+  assert.equal(inlineTalk.style.display, "inline-flex");
+  assert.equal(inlineTalk.disabled, true, "Talk is disabled while transcribing");
+  assert.equal(inlineCancel.style.display, "none");
+
+  // Clicking Send or pressing Enter a second time while transcribing must also be swallowed.
+  idleSendBtn.click();
+  textarea.dispatchEvent({ key: "Enter", shiftKey: false, isComposing: false, type: "keydown" });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(submissions, [], "Duplicate Send/Enter during transcription must be ignored");
+
+  // Once final STT resolves, the complete transcript is submitted with attachments preserved.
+  assert.ok(resolveStt, "Final /wk/api/stt/transcribe request must have been issued");
+  resolveStt();
+  await new Promise((r) => setTimeout(r, 60));
+  assert.deepEqual(submissions, [
+    { kind: "send", text: "complete recognized sentence", attachments: ["voice-note.png"] },
+  ]);
+  assert.equal(ext.state.transcribing, false);
+  assert.equal(inlineTalk.disabled, false, "Talk is re-enabled after submit completes");
+  assert.equal(inlineTalk.children[0].textContent, "Talk");
+  assert.equal(idleSendBtn.classList.contains("wk-send-armed"), false, "Send armed class cleared after submit");
+  assert.equal(idleSendBtn.getAttribute("aria-busy"), null);
+  assert.equal(idleSendBtn.getAttribute("title"), "Send", "Original Send title restored");
+  assert.equal(idleSendBtn.disabled, true, "Previously-disabled Send returns to disabled when textarea is empty");
+
+  // 11b. Cancelling a recording on an empty composer restores disabled Send & Talk cleanly.
+  idleSendBtn.disabled = true;
+  textarea.value = "";
+  submissions = [];
+  inlineTalk.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(ext.state.recording, true);
+  assert.equal(idleSendBtn.disabled, false);
+  inlineCancel.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(ext.state.recording, false);
+  assert.deepEqual(submissions, []);
+  assert.equal(inlineTalk.style.display, "inline-flex");
+  assert.equal(inlineTalk.disabled, false);
+  assert.equal(idleSendBtn.disabled, true, "Cancelling on empty composer re-disables Send");
+  assert.equal(idleSendBtn.classList.contains("wk-send-armed"), false);
+
+  // 11c. Pressing Enter in the composer while recording waits for final STT instead of sending partial text.
+  textarea.value = "Draft:";
+  composerAttachments = ["doc.png"];
+  idleSendBtn.disabled = false;
+  submissions = [];
+  nextFinalSttResolver = () =>
+    new Promise((resolve) => {
+      resolveStt = () =>
+        resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ text: "sent via enter", prompt_text: "sent via enter" }),
+        });
+    });
+  inlineTalk.click();
+  await new Promise((r) => setTimeout(r, 20));
+  ext.applyDictationToComposer(ext.state.dictation, "sent via");
+  textarea.dispatchEvent({ key: "Enter", shiftKey: false, isComposing: false, type: "keydown" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(submissions, [], "Enter during recording must wait for final STT");
+  resolveStt();
+  await new Promise((r) => setTimeout(r, 60));
+  assert.deepEqual(submissions, [
+    { kind: "send", text: "Draft: sent via enter", attachments: ["doc.png"] },
+  ]);
+
+  // 11d. During streaming, clicking Steer while recording waits for STT and steers,
+  //      while clicking Stop (abort agent) is NOT intercepted.
+  const { stopBtn: streamStopBtn, steerBtn: streamSteerBtn, followUpBtn: streamFollowBtn } = makeComposerMode("streaming");
+  ext.state.isStreaming = true;
+  ext.state.bargeInMode = "steer";
+  textarea.value = "";
+  composerAttachments = [];
+  submissions = [];
+  nextFinalSttResolver = () =>
+    new Promise((resolve) => {
+      resolveStt = () =>
+        resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ text: "focus on tests", prompt_text: "focus on tests" }),
+        });
+    });
+  inlineTalk.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(streamSteerBtn.classList.contains("wk-recording"), true);
+  assert.equal(streamFollowBtn.classList.contains("wk-send-armed"), true);
+  assert.equal(streamStopBtn.classList.contains("wk-send-armed"), false, "Agent Stop button must not be hijacked");
+  streamStopBtn.click();
+  assert.deepEqual(submissions, [{ kind: "stop" }], "Agent Stop button still fires immediately");
+  submissions = [];
+  streamSteerBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(submissions, [], "Steer waits for final STT before submitting");
+  resolveStt();
+  await new Promise((r) => setTimeout(r, 60));
+  assert.deepEqual(submissions, [{ kind: "steer", text: "focus on tests", attachments: [] }]);
+  ext.state.isStreaming = false;
 
   // 12. Concise voice mode suppresses intermediate messages and speaks only the compressed
   //     final assistant message once on turn completion.
