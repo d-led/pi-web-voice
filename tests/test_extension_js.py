@@ -1026,3 +1026,284 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
     )
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     assert "JS_EXTENSION_TESTS_OK" in proc.stdout
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_replay_switch_while_speaking_keeps_stop_icon_and_can_stop(tmp_path):
+    harness = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+class FakeEl {
+  constructor(tag, attrs = {}) {
+    this.tagName = tag.toUpperCase();
+    this.attrs = { ...attrs };
+    this.children = [];
+    this.parentElement = null;
+    this.style = {};
+    this.classList = {
+      _set: new Set((attrs.class || "").split(/\s+/).filter(Boolean)),
+      add(...xs) { xs.forEach((x) => this._set.add(x)); },
+      remove(...xs) { xs.forEach((x) => this._set.delete(x)); },
+      toggle(x, force) {
+        const has = this._set.has(x);
+        const next = force === undefined ? !has : Boolean(force);
+        if (next) this._set.add(x); else this._set.delete(x);
+        return next;
+      },
+      contains(x) { return this._set.has(x); },
+    };
+    this.id = attrs.id || "";
+    this.textContent = attrs.textContent || "";
+    this.innerHTML = "";
+    this.listeners = new Map();
+    this.isConnected = true;
+  }
+  get className() { return [...this.classList._set].join(" "); }
+  set className(v) { this.classList._set = new Set(String(v || "").split(/\s+/).filter(Boolean)); }
+  appendChild(child) {
+    if (child.parentElement) {
+      const i = child.parentElement.children.indexOf(child);
+      if (i !== -1) child.parentElement.children.splice(i, 1);
+    }
+    child.parentElement = this;
+    child.isConnected = true;
+    this.children.push(child);
+    return child;
+  }
+  insertBefore(child, refNode) {
+    if (child.parentElement) {
+      const i = child.parentElement.children.indexOf(child);
+      if (i !== -1) child.parentElement.children.splice(i, 1);
+    }
+    child.parentElement = this;
+    child.isConnected = true;
+    if (!refNode) { this.children.push(child); return child; }
+    const idx = this.children.indexOf(refNode);
+    if (idx === -1) this.children.push(child);
+    else this.children.splice(idx, 0, child);
+    return child;
+  }
+  get nextSibling() {
+    if (!this.parentElement) return null;
+    const i = this.parentElement.children.indexOf(this);
+    return i >= 0 && i + 1 < this.parentElement.children.length ? this.parentElement.children[i + 1] : null;
+  }
+  get nextElementSibling() { return this.nextSibling; }
+  getAttribute(k) { return this.attrs[k] ?? null; }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === "id") this.id = String(v); }
+  removeAttribute(k) { delete this.attrs[k]; }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  click() {
+    for (const fn of this.listeners.get("click") || []) fn({ preventDefault() {}, stopPropagation() {} });
+  }
+  contains(el) {
+    let cur = el;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+  closest(sel) {
+    let cur = this;
+    while (cur) {
+      if (sel.startsWith("#") && cur.id === sel.slice(1)) return cur;
+      const attrMatch = sel.match(/^\[([^=\]]+)="([^"]*)"\]$/);
+      if (attrMatch && cur.attrs[attrMatch[1]] === attrMatch[2]) return cur;
+      if (sel.toUpperCase() === cur.tagName) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const visit = (node) => {
+      for (const ch of node.children || []) {
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === ".markdown-body" && ch.classList.contains("markdown-body")) out.push(ch);
+        visit(ch);
+      }
+    };
+    visit(this);
+    return out;
+  }
+  querySelector(sel) {
+    if (!this._stubs) this._stubs = new Map();
+    if (!this._stubs.has(sel)) this._stubs.set(sel, new FakeEl("div"));
+    return this._stubs.get(sel);
+  }
+}
+
+const body = new FakeEl("body");
+const head = new FakeEl("head");
+const document = {
+  body,
+  head,
+  documentElement: { style: {} },
+  readyState: "complete",
+  createElement: (tag) => new FakeEl(tag),
+  getElementById: () => null,
+  querySelectorAll: (sel) => body.querySelectorAll(sel),
+  querySelector: () => null,
+  addEventListener: () => {},
+  removeEventListener: () => {},
+};
+
+const createdAudio = [];
+let nextUrlId = 0;
+class FakeAudio {
+  constructor(url) {
+    this.url = url;
+    this._src = url;
+    this.paused = true;
+    this.ended = false;
+    this.listeners = new Map();
+    this.pauseCalls = 0;
+    this.playCalls = 0;
+    createdAudio.push(this);
+  }
+  get src() { return this._src; }
+  set src(v) {
+    this._src = v;
+    if (v === "") {
+      // Simulate real browsers firing an async media error when src is cleared.
+      setTimeout(() => this.emit("error"), 0);
+    }
+  }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+    this.listeners.get(type).add(fn);
+  }
+  removeEventListener(type, fn) {
+    this.listeners.get(type)?.delete(fn);
+  }
+  emit(type) {
+    for (const fn of [...(this.listeners.get(type) || [])]) fn();
+  }
+  play() {
+    this.playCalls += 1;
+    this.paused = false;
+    return Promise.resolve();
+  }
+  pause() {
+    this.pauseCalls += 1;
+    this.paused = true;
+  }
+}
+
+const fetchCalls = [];
+const sandbox = {
+  window: null,
+  document,
+  navigator: {},
+  location: { origin: "http://127.0.0.1:7860", pathname: "/", reload() {} },
+  console,
+  setTimeout,
+  clearTimeout,
+  setInterval,
+  clearInterval,
+  addEventListener: () => {},
+  removeEventListener: () => {},
+  Promise,
+  AbortController,
+  URL: {
+    createObjectURL: () => `blob:fake-${++nextUrlId}`,
+    revokeObjectURL: () => {},
+  },
+  Audio: FakeAudio,
+  EventSource: class { constructor() {} addEventListener() {} close() {} },
+  fetch: async (url, init) => {
+    const bodyText = init?.body ? JSON.parse(init.body).text : "";
+    fetchCalls.push(bodyText);
+    if (url === "/wk/api/tts/synthesize") {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => "en" },
+        blob: async () => ({ text: bodyText }),
+      };
+    }
+    return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({}) };
+  },
+  localStorage: { getItem: () => null, setItem: () => {} },
+  sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+};
+sandbox.window = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
+const ext = sandbox.__wkHostExtension;
+
+function addAssistantMessage(text) {
+  const wrap = new FakeEl("div", { "data-message-role": "assistant" });
+  wrap.appendChild(new FakeEl("div", { class: "markdown-body", textContent: text }));
+  const actions = new FakeEl("div");
+  const copyBtn = new FakeEl("button", { title: "Copy message", textContent: "Copy" });
+  copyBtn.style.opacity = "1";
+  actions.appendChild(copyBtn);
+  wrap.appendChild(actions);
+  body.appendChild(wrap);
+  ext.ensureMessageReplayButtons();
+  return actions.children[1];
+}
+
+const flush = () => new Promise((r) => setTimeout(r, 15));
+
+(async () => {
+  const prevReplay = addAssistantMessage("Previous message spoken here.");
+  const lastReplay = addAssistantMessage("Last message spoken here.");
+
+  // 1. Replay the last message; wait until its FakeAudio is actively playing.
+  lastReplay.click();
+  await flush();
+  assert.equal(createdAudio.length, 1);
+  assert.equal(lastReplay.getAttribute("aria-pressed"), "true");
+  assert.equal(lastReplay.getAttribute("aria-label"), "Stop replay");
+  assert.equal(lastReplay.classList.contains("wk-replaying"), true);
+  assert.equal(ext.ttsQueue.hasActiveOrQueued, true);
+
+  // 2. While the last message is still playing, click Replay on the previous message.
+  prevReplay.click();
+  await flush();
+  assert.equal(createdAudio.length, 2, "Should stop previous audio and start the new replay");
+  assert.equal(createdAudio[0].pauseCalls >= 1, true, "First message audio must be stopped");
+  assert.equal(createdAudio[1].paused, false, "Previous message audio should still be playing");
+  assert.equal(ext.ttsQueue.hasActiveOrQueued, true, "Queue must stay active after old drain exits");
+  assert.equal(lastReplay.getAttribute("aria-pressed"), "false");
+  assert.equal(lastReplay.getAttribute("aria-label"), "Replay message");
+  assert.equal(prevReplay.getAttribute("aria-pressed"), "true", "Previous message icon must switch to Stop replay");
+  assert.equal(prevReplay.getAttribute("aria-label"), "Stop replay");
+  assert.equal(prevReplay.classList.contains("wk-replaying"), true);
+
+  // 3. Clicking Stop replay on the previous message stops it cleanly instead of restarting.
+  prevReplay.click();
+  await flush();
+  assert.equal(createdAudio.length, 2, "Second click must stop playback, not spawn a new audio");
+  assert.equal(createdAudio[1].paused, true, "Active audio must be paused");
+  assert.equal(ext.ttsQueue.hasActiveOrQueued, false);
+  assert.equal(prevReplay.getAttribute("aria-pressed"), "false");
+  assert.equal(prevReplay.getAttribute("aria-label"), "Replay message");
+  assert.equal(prevReplay.classList.contains("wk-replaying"), false);
+
+  console.log("REPLAY_SWITCH_TEST_OK");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    harness_file = tmp_path / "replay_switch.cjs"
+    harness_file.write_text(harness, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(harness_file), str(_EXT_JS)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "REPLAY_SWITCH_TEST_OK" in proc.stdout

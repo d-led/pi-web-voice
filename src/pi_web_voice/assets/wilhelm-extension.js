@@ -129,8 +129,10 @@
       this._enabled = true;
       this._currentAudio = null;
       this._currentUrl = null;
+      this._resolveCurrentPlay = null;
       this._controllers = new Set();
       this._generation = 0;
+      this._drainId = 0;
       this._fallbackLang = "en";
       this._voiceChoice = "en";
     }
@@ -214,6 +216,7 @@
 
     clear() {
       this._generation += 1;
+      this._drainId += 1;
       this._queue.length = 0;
       this._muted = false;
       for (const ctrl of this._controllers) {
@@ -228,6 +231,8 @@
     }
 
     _stopCurrentAudio() {
+      const resolvePlay = this._resolveCurrentPlay;
+      this._resolveCurrentPlay = null;
       if (this._currentAudio) {
         try {
           this._currentAudio.pause();
@@ -241,6 +246,7 @@
         } catch (e) {}
         this._currentUrl = null;
       }
+      if (resolvePlay) resolvePlay();
     }
 
     async _fetchAudio(text, fallbackLang) {
@@ -270,17 +276,22 @@
 
     async _drain() {
       if (this._playing) return;
+      const drainId = ++this._drainId;
       this._playing = true;
       this._onPlaybackChange();
       const startGen = this._generation;
       try {
-        while (this._queue.length && this._generation === startGen) {
+        while (
+          this._queue.length &&
+          this._generation === startGen &&
+          this._drainId === drainId
+        ) {
           if (this._muted) break;
           const item = this._queue.shift();
           if (!item || item.gen !== this._generation) continue;
           if (!item.force && !this._enabled) continue;
           const blob = await item.blobPromise;
-          if (!blob || item.gen !== this._generation) continue;
+          if (!blob || item.gen !== this._generation || this._drainId !== drainId) continue;
           if (!item.force && !this._enabled) continue;
           if (this._muted) {
             this._queue.unshift({
@@ -294,9 +305,11 @@
           await this._playBlob(blob, startGen, item.force);
         }
       } finally {
-        this._playing = false;
-        this._onPlaybackChange();
-        if (!this._muted && !this._queue.length) this._onStatus("Ready");
+        if (this._drainId === drainId) {
+          this._playing = false;
+          this._onPlaybackChange();
+          if (!this._muted && !this._queue.length) this._onStatus("Ready");
+        }
       }
     }
 
@@ -314,10 +327,17 @@
         this._onStatus("Speaking…");
         this._onPlaybackChange();
 
+        let done = false;
         const finish = () => {
+          if (done) return;
+          done = true;
+          audio.removeEventListener?.("ended", finish);
+          audio.removeEventListener?.("error", finish);
+          if (this._resolveCurrentPlay === finish) this._resolveCurrentPlay = null;
           if (this._currentAudio === audio) this._stopCurrentAudio();
           resolve();
         };
+        this._resolveCurrentPlay = finish;
         audio.addEventListener("ended", finish, { once: true });
         audio.addEventListener("error", finish, { once: true });
         audio.play().catch(finish);
