@@ -1680,6 +1680,40 @@
     return null;
   }
 
+  const SPEAK_ON_ICON_SVG =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M2 10v3"></path>' +
+    '<path d="M6 6v11"></path>' +
+    '<path d="M10 3v18"></path>' +
+    '<path d="M14 8v7"></path>' +
+    '<path d="M18 5v13"></path>' +
+    '<path d="M22 10v3"></path>' +
+    "</svg>";
+
+  const SPEAK_OFF_ICON_SVG =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M2 10v3"></path>' +
+    '<path d="M6 6v11"></path>' +
+    '<path d="M10 3v18"></path>' +
+    '<path d="M14 8v7"></path>' +
+    '<path d="M18 5v13"></path>' +
+    '<path d="M22 10v3"></path>' +
+    '<line x1="2" y1="2" x2="22" y2="22"></line>' +
+    "</svg>";
+
+  function renderBottomSpeakButton() {
+    const btn = bottomSpeakEls.btn;
+    if (!btn) return;
+    const enabled = Boolean(state.speakEnabled);
+    btn.className = "wk-bottom-speak-btn" + (enabled ? "" : " wk-muted");
+    btn.setAttribute("aria-pressed", enabled ? "true" : "false");
+    const label = enabled ? "Disable spoken replies" : "Enable spoken replies";
+    btn.setAttribute("aria-label", label);
+    btn.title = `${label} (Alt+M)`;
+    btn.textContent = "";
+    btn.innerHTML = enabled ? SPEAK_ON_ICON_SVG : SPEAK_OFF_ICON_SVG;
+  }
+
   function ensureBottomSpeakButton() {
     const btn = bottomSpeakEls.btn;
     if (!btn) return false;
@@ -1687,6 +1721,9 @@
     if (!soundBtn || !soundBtn.parentElement) return false;
     if (soundBtn.style?.height) {
       btn.style.height = soundBtn.style.height;
+    }
+    if (soundBtn.style?.width) {
+      btn.style.width = soundBtn.style.width;
     }
     const parent = soundBtn.parentElement;
     if (btn.parentElement !== parent || btn.previousElementSibling !== soundBtn || !btn.isConnected) {
@@ -1903,11 +1940,7 @@
     ensureComposerVoiceButtons();
     ensureTopHostButton();
     ensureBottomSpeakButton();
-    if (bottomSpeakEls.btn) {
-      bottomSpeakEls.btn.textContent = state.speakEnabled ? "Speak: On" : "Speak: Off";
-      bottomSpeakEls.btn.className = "wk-bottom-speak-btn" + (state.speakEnabled ? "" : " wk-muted");
-      bottomSpeakEls.btn.setAttribute("aria-pressed", state.speakEnabled ? "true" : "false");
-    }
+    renderBottomSpeakButton();
     if (composerVoiceEls.talkBtn) {
       const labelEl = composerVoiceEls.talkLabel;
       if (state.recording) {
@@ -2236,11 +2269,8 @@
     const bottomSpeakBtn = document.createElement("button");
     bottomSpeakBtn.type = "button";
     bottomSpeakBtn.id = "wk-bottom-speak";
-    bottomSpeakBtn.className = "wk-bottom-speak-btn";
-    bottomSpeakBtn.setAttribute("aria-pressed", state.speakEnabled ? "true" : "false");
-    bottomSpeakBtn.title = "Toggle spoken replies (Alt+M)";
-    bottomSpeakBtn.textContent = state.speakEnabled ? "Speak: On" : "Speak: Off";
     bottomSpeakEls = { btn: bottomSpeakBtn };
+    renderBottomSpeakButton();
     ensureBottomSpeakButton();
     ensureMessageReplayButtons();
 

@@ -203,6 +203,7 @@ const soundBtn = new FakeEl("button", {
   title: "Enable completion sound",
 });
 soundBtn.style.height = "28px";
+soundBtn.style.width = "28px";
 const bottomAfter = new FakeEl("button", { "aria-label": "Other control", textContent: "More" });
 bottomControls.appendChild(soundBtn);
 bottomControls.appendChild(bottomAfter);
@@ -709,16 +710,26 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
     "Speak button must appear right after Enable completion sound"
   );
   assert.equal(bottomControls.children[2], bottomAfter);
-  assert.equal(bottomSpeakBtn.textContent, "Speak: On");
+  assert.equal(bottomSpeakBtn.textContent, "", "Speak toggle must be icon-only with no text label");
+  assert.equal(bottomSpeakBtn.innerHTML.includes("<svg"), true, "Speak ON must render an SVG icon");
+  assert.equal(bottomSpeakBtn.innerHTML.includes("<line "), false, "Speak ON icon must not show a slash");
+  assert.equal(bottomSpeakBtn.getAttribute("aria-label"), "Disable spoken replies");
   assert.equal(bottomSpeakBtn.style.height, "28px");
+  assert.equal(bottomSpeakBtn.style.width, "28px");
   ext2.state.speakEnabled = true;
   bottomSpeakBtn.click();
   assert.equal(ext2.state.speakEnabled, false);
-  assert.equal(bottomSpeakBtn.textContent, "Speak: Off");
+  assert.equal(bottomSpeakBtn.textContent, "");
+  assert.equal(bottomSpeakBtn.innerHTML.includes("<line "), true, "Speak OFF icon must show a slash");
+  assert.equal(bottomSpeakBtn.getAttribute("aria-label"), "Enable spoken replies");
+  assert.equal(bottomSpeakBtn.getAttribute("aria-pressed"), "false");
   assert.equal(bottomSpeakBtn.classList.contains("wk-muted"), true);
   bottomSpeakBtn.click();
   assert.equal(ext2.state.speakEnabled, true);
-  assert.equal(bottomSpeakBtn.textContent, "Speak: On");
+  assert.equal(bottomSpeakBtn.textContent, "");
+  assert.equal(bottomSpeakBtn.innerHTML.includes("<line "), false);
+  assert.equal(bottomSpeakBtn.getAttribute("aria-pressed"), "true");
+  assert.equal(bottomSpeakBtn.classList.contains("wk-muted"), false);
 
   // 15. Replay button is placed as a small loudspeaker icon right after Copy message on every message (not on floating dock).
   assert.equal(
