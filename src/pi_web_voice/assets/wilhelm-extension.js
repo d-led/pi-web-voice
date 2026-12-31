@@ -3,7 +3,6 @@
   if (window.__wkExtensionLoaded) return;
   window.__wkExtensionLoaded = true;
 
-  const DOCK_POS_STORAGE_KEY = "wk_dock_position_v1";
   const CONTINUOUS_MODE_KEY = "wk_continuous_mode_v1";
 
   function readContinuousPref() {
@@ -1110,10 +1109,7 @@
     let buttons = [];
     for (const container of containers) {
       const found = [...container.querySelectorAll("button:not([disabled])")].filter(
-        (btn) =>
-          !btn.closest("#wk-voice-dock") &&
-          !btn.closest("#wk-host-drawer") &&
-          !btn.closest("#wk-composer-voice")
+        (btn) => !btn.closest("#wk-host-drawer") && !btn.closest("#wk-composer-voice")
       );
       if (found.length) {
         buttons = found;
@@ -1212,7 +1208,7 @@
     }
 
     for (const el of document.querySelectorAll("button, a")) {
-      if (el.closest("#wk-voice-dock") || el.closest("#wk-host-drawer")) continue;
+      if (el.closest("#wk-host-drawer")) continue;
       const txt = (el.textContent || el.getAttribute("aria-label") || el.getAttribute("title") || "").trim();
       if (/new\s*(chat|session)|新建|новая/i.test(txt)) {
         el.click();
@@ -1628,14 +1624,15 @@
   }
 
   // =========================================================================
-  // 7. Draggable/Collapsible Voice Dock, Inline Composer Voice & Host Drawer UI
+  // 7. Top-Panel Host & Continuous, Bottom Speak, Message Replay & Drawer UI
   // =========================================================================
-  let dockEls = {};
   let topHostEls = {};
+  let topContEls = {};
   let bottomSpeakEls = {};
   let composerVoiceEls = {};
   let drawerEls = {};
   let composerObserver = null;
+  let lastStatusText = "Ready";
 
   const COMPLETION_SOUND_LABELS = new Set([
     "enable completion sound",
@@ -1658,7 +1655,6 @@
     if (!el || el.tagName !== "BUTTON") return false;
     if (
       el.closest("#wk-host-drawer") ||
-      el.closest("#wk-voice-dock") ||
       el.closest("#wk-composer-voice")
     ) {
       return false;
@@ -1750,7 +1746,6 @@
     if (el.getAttribute("data-wk-replay") === "1") return false;
     if (
       el.closest("#wk-host-drawer") ||
-      el.closest("#wk-voice-dock") ||
       el.closest("#wk-composer-voice")
     ) {
       return false;
@@ -1922,41 +1917,61 @@
 
   function findToolsButton() {
     const exact = [...document.querySelectorAll('button[data-top-panel-button="tools"]')].filter(
-      (btn) => !btn.closest("#wk-host-drawer") && !btn.closest("#wk-voice-dock")
+      (btn) => !btn.closest("#wk-host-drawer")
     );
     if (exact.length) return exact[0];
     const mobile = [...document.querySelectorAll('button[data-mobile-toolbar-action="tools"]')].filter(
-      (btn) => !btn.closest("#wk-host-drawer") && !btn.closest("#wk-voice-dock")
+      (btn) => !btn.closest("#wk-host-drawer")
     );
     if (mobile.length) return mobile[0];
     return null;
   }
 
+  function applyTopPanelButtonLayout(els, toolsBtn, isMobile) {
+    if (!els?.btn) return;
+    els.btn.classList.toggle("wk-mobile", isMobile);
+    if (isMobile) {
+      els.btn.style.width = toolsBtn.style?.width || "40px";
+      if (els.label) els.label.style.display = "none";
+      if (els.icon) {
+        els.icon.setAttribute("width", "16");
+        els.icon.setAttribute("height", "16");
+      }
+    } else {
+      els.btn.style.width = "";
+      if (els.label) els.label.style.display = "";
+      if (els.icon) {
+        els.icon.setAttribute("width", "12");
+        els.icon.setAttribute("height", "12");
+      }
+    }
+  }
+
   function ensureTopHostButton() {
-    const btn = topHostEls.btn;
-    if (!btn) return false;
+    const hostBtn = topHostEls.btn;
+    if (!hostBtn) return false;
     const toolsBtn = findToolsButton();
     if (!toolsBtn || !toolsBtn.parentElement) return false;
     const isMobile = Boolean(toolsBtn.getAttribute("data-mobile-toolbar-action"));
-    btn.classList.toggle("wk-mobile", isMobile);
-    if (isMobile) {
-      btn.style.width = toolsBtn.style?.width || "40px";
-      if (topHostEls.label) topHostEls.label.style.display = "none";
-      if (topHostEls.icon) {
-        topHostEls.icon.setAttribute("width", "16");
-        topHostEls.icon.setAttribute("height", "16");
-      }
-    } else {
-      btn.style.width = "";
-      if (topHostEls.label) topHostEls.label.style.display = "";
-      if (topHostEls.icon) {
-        topHostEls.icon.setAttribute("width", "12");
-        topHostEls.icon.setAttribute("height", "12");
-      }
-    }
+    applyTopPanelButtonLayout(topHostEls, toolsBtn, isMobile);
     const parent = toolsBtn.parentElement;
-    if (btn.parentElement !== parent || btn.previousElementSibling !== toolsBtn || !btn.isConnected) {
-      parent.insertBefore(btn, toolsBtn.nextSibling);
+    if (
+      hostBtn.parentElement !== parent ||
+      hostBtn.previousElementSibling !== toolsBtn ||
+      !hostBtn.isConnected
+    ) {
+      parent.insertBefore(hostBtn, toolsBtn.nextSibling);
+    }
+    const contBtn = topContEls.btn;
+    if (contBtn) {
+      applyTopPanelButtonLayout(topContEls, toolsBtn, isMobile);
+      if (
+        contBtn.parentElement !== parent ||
+        contBtn.previousElementSibling !== hostBtn ||
+        !contBtn.isConnected
+      ) {
+        parent.insertBefore(contBtn, hostBtn.nextSibling);
+      }
     }
     return true;
   }
@@ -2008,15 +2023,18 @@
         if (composerVoiceEls.cancelBtn) composerVoiceEls.cancelBtn.style.display = "none";
       }
     }
-    if (!dockEls.dot) return;
-    if (state.recording) {
-      dockEls.dot.className = "wk-dot wk-rec";
-    } else {
-      const bridgeStatus = state.statusPayload?.bridge?.status;
-      dockEls.dot.className = "wk-dot" + (bridgeStatus && bridgeStatus !== "ready" ? " wk-warn" : "");
+    if (topContEls.btn) {
+      topContEls.btn.classList.toggle("active", Boolean(vad.active));
+      topContEls.btn.classList.toggle("wk-recording", Boolean(state.recording));
+      topContEls.btn.setAttribute("aria-pressed", vad.active ? "true" : "false");
+      if (topContEls.label) {
+        topContEls.label.textContent = vad.active ? "Continuous ●" : "Continuous";
+      }
+      topContEls.btn.title =
+        lastStatusText && lastStatusText !== "Ready"
+          ? `Hands-free Continuous VAD (Alt+C) — ${lastStatusText}`
+          : "Hands-free Continuous VAD (Alt+C)";
     }
-    dockEls.contBtn.className = "wk-dock-item" + (vad.active ? " wk-active" : "");
-    dockEls.contBtn.textContent = vad.active ? "Continuous ●" : "Continuous";
   };
 
   function renderSettingsInDrawer(settingsPayload) {
@@ -2210,90 +2228,7 @@
     }, 2000);
   }
 
-  function setupDockDrag(dock, handle) {
-    const clampDockPosition = (left, top) => {
-      const maxLeft = Math.max(4, window.innerWidth - Math.max(dock.offsetWidth, 120) - 4);
-      const maxTop = Math.max(4, window.innerHeight - Math.max(dock.offsetHeight, 36) - 4);
-      return { left: clamp(left, 4, maxLeft), top: clamp(top, 4, maxTop) };
-    };
-
-    try {
-      const savedPos = JSON.parse(window.localStorage.getItem(DOCK_POS_STORAGE_KEY) || "null");
-      if (savedPos && typeof savedPos.left === "number" && typeof savedPos.top === "number") {
-        const pos = clampDockPosition(savedPos.left, savedPos.top);
-        dock.classList.add("wk-custom-pos");
-        dock.style.left = `${pos.left}px`;
-        dock.style.top = `${pos.top}px`;
-      }
-    } catch (e) {}
-
-    let dragging = false;
-    let offsetX = 0;
-    let offsetY = 0;
-
-    handle.addEventListener("pointerdown", (evt) => {
-      dragging = true;
-      const rect = dock.getBoundingClientRect();
-      offsetX = evt.clientX - rect.left;
-      offsetY = evt.clientY - rect.top;
-      dock.classList.add("wk-custom-pos");
-      dock.style.left = `${rect.left}px`;
-      dock.style.top = `${rect.top}px`;
-      try {
-        handle.setPointerCapture?.(evt.pointerId);
-      } catch (e) {}
-      evt.preventDefault();
-    });
-
-    window.addEventListener("pointermove", (evt) => {
-      if (!dragging) return;
-      const pos = clampDockPosition(evt.clientX - offsetX, evt.clientY - offsetY);
-      dock.style.left = `${pos.left}px`;
-      dock.style.top = `${pos.top}px`;
-    });
-
-    window.addEventListener("pointerup", () => {
-      if (!dragging) return;
-      dragging = false;
-      try {
-        const rect = dock.getBoundingClientRect();
-        window.localStorage.setItem(
-          DOCK_POS_STORAGE_KEY,
-          JSON.stringify({ left: Math.round(rect.left), top: Math.round(rect.top) })
-        );
-      } catch (e) {}
-    });
-
-    window.addEventListener("resize", () => {
-      if (!dock.classList.contains("wk-custom-pos")) return;
-      const rect = dock.getBoundingClientRect();
-      const pos = clampDockPosition(rect.left, rect.top);
-      dock.style.left = `${pos.left}px`;
-      dock.style.top = `${pos.top}px`;
-    });
-  }
-
   function buildUi() {
-    const dock = document.createElement("div");
-    dock.id = "wk-voice-dock";
-    dock.setAttribute("role", "region");
-    dock.setAttribute("aria-label", "Wilhelm Voice Controls");
-    dock.innerHTML = `
-      <span class="wk-drag-handle" id="wk-dock-drag" title="Drag Voice Dock">⋮⋮</span>
-      <span class="wk-dot" id="wk-dock-dot" title="Wilhelm host status"></span>
-      <button type="button" id="wk-dock-cont" class="wk-dock-item" title="Hands-free Continuous VAD (Alt+C)">Continuous</button>
-      <span class="wk-status-text wk-dock-item" id="wk-dock-status">Ready</span>
-    `;
-    document.body.appendChild(dock);
-
-    dockEls = {
-      dock,
-      dragHandle: dock.querySelector("#wk-dock-drag"),
-      dot: dock.querySelector("#wk-dock-dot"),
-      contBtn: dock.querySelector("#wk-dock-cont"),
-      status: dock.querySelector("#wk-dock-status"),
-    };
-
     const topHostBtn = document.createElement("button");
     topHostBtn.type = "button";
     topHostBtn.id = "wk-top-host";
@@ -2313,6 +2248,26 @@
     topHostLabel.textContent = "Host";
     topHostBtn.appendChild(topHostLabel);
     topHostEls = { btn: topHostBtn, icon: topHostIcon, label: topHostLabel };
+
+    const topContBtn = document.createElement("button");
+    topContBtn.type = "button";
+    topContBtn.id = "wk-top-cont";
+    topContBtn.className = "wk-top-cont-btn";
+    topContBtn.setAttribute("data-top-panel-button", "wk-continuous");
+    topContBtn.setAttribute("aria-label", "Continuous listening");
+    topContBtn.setAttribute("aria-pressed", "false");
+    topContBtn.title = "Hands-free Continuous VAD (Alt+C)";
+    topContBtn.innerHTML =
+      '<svg class="wk-cont-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0" aria-hidden="true">' +
+      '<circle cx="12" cy="12" r="2"></circle>' +
+      '<path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"></path>' +
+      "</svg>";
+    const topContIcon = topContBtn.querySelector("svg");
+    const topContLabel = document.createElement("span");
+    topContLabel.className = "top-bar-label";
+    topContLabel.textContent = "Continuous";
+    topContBtn.appendChild(topContLabel);
+    topContEls = { btn: topContBtn, icon: topContIcon, label: topContLabel };
     ensureTopHostButton();
 
     const bottomSpeakBtn = document.createElement("button");
@@ -2385,7 +2340,9 @@
           !composerWrap.isConnected || !composerWrap.parentElement?.classList?.contains("chat-composer-row");
         const needTopHost =
           !topHostBtn.isConnected ||
-          topHostBtn.previousElementSibling?.getAttribute?.("data-top-panel-button") !== "tools";
+          topHostBtn.previousElementSibling?.getAttribute?.("data-top-panel-button") !== "tools" ||
+          !topContBtn.isConnected ||
+          topContBtn.previousElementSibling !== topHostBtn;
         const needBottomSpeak =
           !bottomSpeakBtn.isConnected ||
           !isCompletionSoundButton(bottomSpeakBtn.previousElementSibling);
@@ -2396,12 +2353,13 @@
       composerObserver.observe(document.body, { childList: true, subtree: true });
     }
 
-    setupDockDrag(dock, dockEls.dragHandle);
-
     setStatus = (text) => {
-      if (dockEls.status) {
-        dockEls.status.textContent = text;
-        dockEls.status.title = text;
+      lastStatusText = String(text || "Ready");
+      if (topContEls.btn) {
+        topContEls.btn.title =
+          lastStatusText !== "Ready"
+            ? `Hands-free Continuous VAD (Alt+C) — ${lastStatusText}`
+            : "Hands-free Continuous VAD (Alt+C)";
       }
     };
 
@@ -2601,7 +2559,7 @@
       });
     });
 
-    // Dock handlers
+    // UI handlers
     const toggleSpeak = (next) => {
       state.speakEnabled = next;
       ttsQueue.setConfig({ enabled: next });
@@ -2614,7 +2572,7 @@
       else void startRecording({ fromContinuous: false });
     });
     composerVoiceEls.cancelBtn.addEventListener("click", () => stopRecording({ cancel: true }));
-    dockEls.contBtn.addEventListener("click", () => void toggleContinuous());
+    topContEls.btn.addEventListener("click", () => void toggleContinuous());
     bottomSpeakEls.btn.addEventListener("click", () => toggleSpeak(!state.speakEnabled));
     topHostEls.btn.addEventListener("click", () => setDrawerOpen(!drawer.classList.contains("open")));
     drawer.querySelector("#wk-drawer-close").addEventListener("click", () => setDrawerOpen(false));

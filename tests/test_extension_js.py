@@ -598,20 +598,9 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
   assert.equal(ext2.vad.active, false);
   assert.equal(sessionStore.has("wk_continuous_mode_v1"), false);
 
-  // 11. Talk / Stop & send button is mounted inside .chat-composer-row (not in #wk-voice-dock),
+  // 11. Talk / Stop & send button is mounted inside .chat-composer-row (no floating voice dock),
   //     and findComposerButtons never confuses it with Pi Web's built-in Send or Stop buttons.
-  const dockEl = body.querySelector("#wk-voice-dock");
-  assert.ok(dockEl, "Floating voice dock should exist");
-  assert.equal(
-    dockEl.innerHTML.includes("wk-dock-talk"),
-    false,
-    "Talk button must not be placed on the floating voice dock"
-  );
-  assert.equal(
-    dockEl.innerHTML.includes("wk-dock-cancel"),
-    false,
-    "Cancel recording button must not be placed on the floating voice dock"
-  );
+  assert.equal(body.querySelector("#wk-voice-dock"), null, "Floating voice dock must be removed completely");
   makeComposerMode("idle");
   assert.equal(ext.ensureComposerVoiceButtons(), true);
   const composerVoice = row.querySelector("#wk-composer-voice");
@@ -667,12 +656,8 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
   );
   assert.deepEqual(conciseSpoken, ["Compressed final answer."]);
 
-  // 13. Host settings button is placed right after Tools on upper panel (not on floating dock).
-  assert.equal(
-    dockEl.innerHTML.includes("wk-dock-host"),
-    false,
-    "Host button must not be placed on the floating voice dock"
-  );
+  // 13. Host settings and Continuous buttons are placed right after Tools on upper panel (no floating dock).
+  assert.equal(body.querySelector("#wk-voice-dock"), null, "Floating voice dock must not exist");
   // Test against a clean top bar (simulating a single loaded extension instance on the page).
   topBar.children = [toolsBtn, topBarAfter];
   toolsBtn.parentElement = topBar;
@@ -685,7 +670,9 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
   );
   const topHostBtn = topBar.children[1];
   assert.ok(topHostBtn && topHostBtn.id === "wk-top-host", "Host button must appear right after Tools");
-  assert.equal(topBar.children[2], topBarAfter, "Following upper panel elements must stay after Host");
+  const topContBtn = topBar.children[2];
+  assert.ok(topContBtn && topContBtn.id === "wk-top-cont", "Continuous button must appear right after Host");
+  assert.equal(topBar.children[3], topBarAfter, "Following upper panel elements must stay after Continuous");
   assert.equal(topHostBtn.getAttribute("aria-pressed"), "false");
   topHostBtn.click();
   assert.equal(topHostBtn.getAttribute("aria-pressed"), "true", "Clicking Host opens drawer and sets aria-pressed");
@@ -693,12 +680,8 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
   topHostBtn.click();
   assert.equal(topHostBtn.getAttribute("aria-pressed"), "false", "Clicking Host again closes drawer");
 
-  // 14. Speak: On button is placed right after Enable completion sound on bottom panel (not on floating dock).
-  assert.equal(
-    dockEl.innerHTML.includes("wk-dock-speak"),
-    false,
-    "Speak button must not be placed on the floating voice dock"
-  );
+  // 14. Speak icon button is placed right after Enable completion sound on bottom panel (no floating dock).
+  assert.equal(body.querySelector("#wk-voice-dock"), null, "Floating voice dock must not exist");
   bottomControls.children = [soundBtn, bottomAfter];
   soundBtn.parentElement = bottomControls;
   bottomAfter.parentElement = bottomControls;
@@ -731,12 +714,8 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
   assert.equal(bottomSpeakBtn.getAttribute("aria-pressed"), "true");
   assert.equal(bottomSpeakBtn.classList.contains("wk-muted"), false);
 
-  // 15. Replay button is placed as a small loudspeaker icon right after Copy message on every message (not on floating dock).
-  assert.equal(
-    dockEl.innerHTML.includes("wk-dock-replay"),
-    false,
-    "Replay button must not be placed on the floating voice dock"
-  );
+  // 15. Replay button is placed as a small loudspeaker icon right after Copy message on every message.
+  assert.equal(body.querySelector("#wk-voice-dock"), null, "Floating voice dock must not exist");
   // Build a user message and an assistant message matching @agegr/pi-web structure.
   const userMsg = new FakeEl("div", { class: "user-message-wrap" });
   const userText = new FakeEl("div", { class: "markdown-body markdown-user-message", textContent: "Hello assistant" });
@@ -824,14 +803,19 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
   assert.equal(replayCleared, 2);
   assert.equal(asstReplay.getAttribute("aria-pressed"), "false");
 
-  // 16. Floating voice dock contains ONLY the Continuous button.
-  const dockButtons = [...dockEl.innerHTML.matchAll(/<button\b[^>]*id="([^"]+)"/gi)].map((m) => m[1]);
-  assert.deepEqual(
-    dockButtons,
-    ["wk-dock-cont"],
-    "Floating panel must contain only the Continuous button"
-  );
-  assert.equal(dockEl.classList.contains("wk-collapsed"), false, "Dock must never stay collapsed");
+  // 16. Floating voice dock is completely removed and Continuous button works on the upper panel.
+  assert.equal(body.querySelector("#wk-voice-dock"), null, "Floating panel must be completely removed");
+  assert.equal(ext2.vad.active, false);
+  topContBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(ext2.vad.active, true, "Clicking upper-panel Continuous button enables VAD");
+  assert.equal(topContBtn.getAttribute("aria-pressed"), "true");
+  assert.equal(topContBtn.classList.contains("active"), true);
+  topContBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(ext2.vad.active, false, "Clicking upper-panel Continuous button again disables VAD");
+  assert.equal(topContBtn.getAttribute("aria-pressed"), "false");
+  assert.equal(topContBtn.classList.contains("active"), false);
 
   console.log("JS_EXTENSION_TESTS_OK");
 })().catch((err) => {
