@@ -1598,10 +1598,21 @@
     updateDockButtons();
   }
 
+  function replayMessageText(text) {
+    const trimmed = String(text || "").trim();
+    if (!trimmed) {
+      setStatus("No message text to replay");
+      return false;
+    }
+    const sp = new SentenceSplitter();
+    ttsQueue.replay([...sp.feed(trimmed), ...sp.flush()], state.fallbackLang);
+    return true;
+  }
+
   function replayLastAssistantReply() {
     let text = (state.conciseVoice && state.lastSpokenText) || state.lastAssistantText;
     if (!text) {
-      const nodes = document.querySelectorAll('[data-role="assistant"], .prose, article');
+      const nodes = document.querySelectorAll('[data-role="assistant"], [data-message-role="assistant"], .prose, article');
       for (let i = nodes.length - 1; i >= 0; i--) {
         const candidate = (nodes[i].textContent || "").trim();
         if (candidate && !nodes[i].closest("#wk-host-drawer")) {
@@ -1614,8 +1625,7 @@
       setStatus("No assistant reply to replay yet");
       return;
     }
-    const sp = new SentenceSplitter();
-    ttsQueue.replay([...sp.feed(text), ...sp.flush()], state.fallbackLang);
+    replayMessageText(text);
   }
 
   // =========================================================================
@@ -1684,6 +1694,146 @@
       parent.insertBefore(btn, soundBtn.nextSibling);
     }
     return true;
+  }
+
+  const COPY_MESSAGE_LABELS = new Set([
+    "copy message",
+    "копировать сообщение",
+    "copier le message",
+    "复制消息",
+    "複製訊息",
+    "메시지 복사",
+    "نسخ الرسالة",
+  ]);
+
+  const replayStyleObservers = new Set();
+  const observedCopyBtns = typeof WeakSet === "function" ? new WeakSet() : null;
+
+  function isCopyMessageButton(el) {
+    if (!el || el.tagName !== "BUTTON") return false;
+    if (el.getAttribute("data-wk-replay") === "1") return false;
+    if (
+      el.closest("#wk-host-drawer") ||
+      el.closest("#wk-voice-dock") ||
+      el.closest("#wk-composer-voice")
+    ) {
+      return false;
+    }
+    const title = String(el.getAttribute("title") || "").trim().toLowerCase();
+    const aria = String(el.getAttribute("aria-label") || "").trim().toLowerCase();
+    return (
+      COPY_MESSAGE_LABELS.has(title) ||
+      COPY_MESSAGE_LABELS.has(aria) ||
+      /copy\s+message/i.test(title) ||
+      /copy\s+message/i.test(aria)
+    );
+  }
+
+  function extractMessageText(copyBtn) {
+    if (!copyBtn) return "";
+    const actionBar = copyBtn.parentElement;
+    const assistantRoot = copyBtn.closest('[data-message-role="assistant"]');
+    const root = assistantRoot || actionBar?.parentElement || null;
+    if (!root) return "";
+
+    const selectors = assistantRoot
+      ? [".markdown-body"]
+      : [".markdown-user-message", ".markdown-custom-message", ".markdown-body"];
+
+    for (const sel of selectors) {
+      const nodes = [...root.querySelectorAll(sel)].filter(
+        (el) =>
+          !el.closest("#wk-host-drawer") &&
+          !el.closest("details") &&
+          (!actionBar || !actionBar.contains(el))
+      );
+      if (nodes.length) {
+        const joined = nodes
+          .map((el) => String(el.textContent || "").trim())
+          .filter(Boolean)
+          .join("\n");
+        if (joined) return joined;
+      }
+    }
+
+    const parts = [];
+    for (const ch of root.children || []) {
+      if (ch === actionBar || ch.tagName === "BUTTON") continue;
+      const t = String(ch.textContent || "").trim();
+      if (t) parts.push(t);
+    }
+    return parts.join("\n");
+  }
+
+  function syncReplayVisibility(copyBtn, replayBtn) {
+    if (!copyBtn || !replayBtn) return;
+    const op = copyBtn.style?.opacity;
+    const pe = copyBtn.style?.pointerEvents;
+    if (op === "0") {
+      replayBtn.style.opacity = "0";
+      replayBtn.style.pointerEvents = "none";
+    } else if (op !== undefined && op !== "") {
+      replayBtn.style.opacity = op;
+      replayBtn.style.pointerEvents = pe || "auto";
+    } else {
+      replayBtn.style.opacity = "";
+      replayBtn.style.pointerEvents = "";
+    }
+  }
+
+  function createMessageReplayButton(copyBtn) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "wk-msg-replay-btn";
+    btn.setAttribute("data-wk-replay", "1");
+    btn.setAttribute("aria-label", "Replay message");
+    btn.title = "Replay message";
+    btn.innerHTML =
+      '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>' +
+      '<path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>' +
+      '<path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>' +
+      "</svg>";
+    btn.addEventListener("click", (evt) => {
+      if (evt && typeof evt.preventDefault === "function") evt.preventDefault();
+      if (evt && typeof evt.stopPropagation === "function") evt.stopPropagation();
+      replayMessageText(extractMessageText(copyBtn));
+    });
+    syncReplayVisibility(copyBtn, btn);
+    if (typeof MutationObserver === "function" && (!observedCopyBtns || !observedCopyBtns.has(copyBtn))) {
+      const obs = new MutationObserver(() => syncReplayVisibility(copyBtn, btn));
+      try {
+        obs.observe(copyBtn, { attributes: true, attributeFilter: ["style"] });
+        replayStyleObservers.add(obs);
+        if (observedCopyBtns) observedCopyBtns.add(copyBtn);
+      } catch (e) {}
+    }
+    return btn;
+  }
+
+  function ensureMessageReplayButtons() {
+    let added = 0;
+    for (const btn of document.querySelectorAll("button")) {
+      if (!isCopyMessageButton(btn)) continue;
+      const parent = btn.parentElement;
+      if (!parent) continue;
+      if (btn.nextElementSibling?.getAttribute?.("data-wk-replay") === "1") {
+        syncReplayVisibility(btn, btn.nextElementSibling);
+        continue;
+      }
+      const replayBtn = createMessageReplayButton(btn);
+      parent.insertBefore(replayBtn, btn.nextSibling);
+      added += 1;
+    }
+    return added;
+  }
+
+  function hasUnmountedCopyMessageButton() {
+    for (const btn of document.querySelectorAll("button")) {
+      if (!isCopyMessageButton(btn)) continue;
+      if (btn.nextElementSibling?.getAttribute?.("data-wk-replay") !== "1") return true;
+    }
+    return false;
   }
 
   function findToolsButton() {
@@ -2056,7 +2206,6 @@
       <span class="wk-dot" id="wk-dock-dot" title="Wilhelm host status"></span>
       <button type="button" id="wk-dock-stop-reply" class="wk-danger" style="display:none" title="Abort reply & stop speech (Alt+S)">Stop reply</button>
       <button type="button" id="wk-dock-cont" class="wk-dock-item" title="Hands-free Continuous VAD (Alt+C)">Continuous</button>
-      <button type="button" id="wk-dock-replay" class="wk-dock-item" title="Replay last assistant reply (Alt+R)">Replay</button>
       <span class="wk-status-text wk-dock-item" id="wk-dock-status">Ready</span>
       <button type="button" id="wk-dock-collapse" class="wk-icon-btn" title="Collapse / expand Voice Dock">−</button>
     `;
@@ -2068,7 +2217,6 @@
       dot: dock.querySelector("#wk-dock-dot"),
       stopReplyBtn: dock.querySelector("#wk-dock-stop-reply"),
       contBtn: dock.querySelector("#wk-dock-cont"),
-      replayBtn: dock.querySelector("#wk-dock-replay"),
       status: dock.querySelector("#wk-dock-status"),
       collapseBtn: dock.querySelector("#wk-dock-collapse"),
     };
@@ -2103,6 +2251,7 @@
     bottomSpeakBtn.textContent = state.speakEnabled ? "Speak: On" : "Speak: Off";
     bottomSpeakEls = { btn: bottomSpeakBtn };
     ensureBottomSpeakButton();
+    ensureMessageReplayButtons();
 
     const composerWrap = document.createElement("span");
     composerWrap.id = "wk-composer-voice";
@@ -2153,6 +2302,7 @@
           ensureComposerVoiceButtons();
           ensureTopHostButton();
           ensureBottomSpeakButton();
+          ensureMessageReplayButtons();
         };
         if (typeof window.requestAnimationFrame === "function") {
           window.requestAnimationFrame(run);
@@ -2169,7 +2319,7 @@
         const needBottomSpeak =
           !bottomSpeakBtn.isConnected ||
           !isCompletionSoundButton(bottomSpeakBtn.previousElementSibling);
-        if (needComposer || needTopHost || needBottomSpeak) {
+        if (needComposer || needTopHost || needBottomSpeak || hasUnmountedCopyMessageButton()) {
           scheduleMount();
         }
       });
@@ -2411,7 +2561,6 @@
     dockEls.stopReplyBtn.addEventListener("click", () => void abortActiveReply());
     dockEls.contBtn.addEventListener("click", () => void toggleContinuous());
     bottomSpeakEls.btn.addEventListener("click", () => toggleSpeak(!state.speakEnabled));
-    dockEls.replayBtn.addEventListener("click", () => replayLastAssistantReply());
     topHostEls.btn.addEventListener("click", () => setDrawerOpen(!drawer.classList.contains("open")));
     drawer.querySelector("#wk-drawer-close").addEventListener("click", () => setDrawerOpen(false));
     backdrop.addEventListener("click", () => setDrawerOpen(false));
@@ -2598,6 +2747,12 @@
         } catch (e) {}
         composerObserver = null;
       }
+      for (const obs of replayStyleObservers) {
+        try {
+          obs.disconnect();
+        } catch (e) {}
+      }
+      replayStyleObservers.clear();
       if (state.dictation) stopDictationPolling(state.dictation);
       vad.stop();
       ttsQueue.clear();
@@ -2615,6 +2770,9 @@
       restoreContinuousIfEnabled,
       startNewSessionInPiWeb,
       replayLastAssistantReply,
+      replayMessageText,
+      extractMessageText,
+      ensureMessageReplayButtons,
       refreshHostStatus,
       ensureComposerVoiceButtons,
       ensureTopHostButton,

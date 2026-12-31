@@ -247,6 +247,28 @@ button.wk-bottom-speak-btn.wk-muted {
   color: var(--text-dim, var(--wk-muted));
 }
 
+/* Per-message loudspeaker Replay icon mounted right after Pi Web's Copy message button */
+button.wk-msg-replay-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  background: none;
+  border: none;
+  border-radius: 5px;
+  color: var(--text-dim, var(--wk-muted));
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity 0.12s, color 0.12s;
+}
+
+button.wk-msg-replay-btn:hover {
+  color: var(--accent, var(--wk-accent));
+}
+
 /* Inline Talk / Stop & send button mounted inside Pi Web's chat composer row */
 #wk-composer-voice {
   display: inline-flex;

@@ -14,7 +14,7 @@ _EXT_JS = (
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
-def test_extension_js_appends_to_composer_and_gracefully_steers():
+def test_extension_js_appends_to_composer_and_gracefully_steers(tmp_path):
     harness = r"""
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -96,6 +96,9 @@ class FakeEl {
       ? this.parentElement.children[idx + 1]
       : null;
   }
+  get nextElementSibling() {
+    return this.nextSibling;
+  }
   get previousElementSibling() {
     if (!this.parentElement) return null;
     const idx = this.parentElement.children.indexOf(this);
@@ -124,6 +127,8 @@ class FakeEl {
       if (sel.startsWith(".") && cur.classList.contains(sel.slice(1))) return cur;
       if (sel === "form" && cur.tagName === "FORM") return cur;
       if (sel === "fieldset" && cur.tagName === "FIELDSET") return cur;
+      if (sel === "details" && cur.tagName === "DETAILS") return cur;
+      if (sel === '[data-message-role="assistant"]' && cur.getAttribute("data-message-role") === "assistant") return cur;
       cur = cur.parentElement;
     }
     return null;
@@ -131,6 +136,14 @@ class FakeEl {
   matches(sel) {
     if (sel === 'button[aria-keyshortcuts*="Alt+Enter"]') {
       return this.tagName === "BUTTON" && (this.getAttribute("aria-keyshortcuts") || "").includes("Alt+Enter");
+    }
+    return false;
+  }
+  contains(other) {
+    let cur = other;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentElement;
     }
     return false;
   }
@@ -144,6 +157,12 @@ class FakeEl {
           if (ch.tagName === "BUTTON" && !ch.disabled) out.push(ch);
         } else if (sel === ".chat-composer-run-label") {
           if (ch.classList.contains("chat-composer-run-label")) out.push(ch);
+        } else if (sel === ".markdown-body") {
+          if (ch.classList.contains("markdown-body")) out.push(ch);
+        } else if (sel === ".markdown-user-message") {
+          if (ch.classList.contains("markdown-user-message")) out.push(ch);
+        } else if (sel === ".markdown-custom-message") {
+          if (ch.classList.contains("markdown-custom-message")) out.push(ch);
         } else if (sel === "textarea.chat-input-textarea") {
           if (ch.tagName === "TEXTAREA" && ch.classList.contains("chat-input-textarea")) out.push(ch);
         } else if (sel === "textarea") {
@@ -348,7 +367,7 @@ sandbox.AudioContext = class FakeAudioContext {
 };
 
 vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
 
 (async () => {
   const ext = sandbox.__wkHostExtension;
@@ -553,7 +572,7 @@ vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
     if (idx !== -1) list.splice(idx, 1);
   };
   vm.createContext(reloadSandbox);
-  vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), reloadSandbox);
+  vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), reloadSandbox);
   await new Promise((r) => setTimeout(r, 20));
   const ext2 = reloadSandbox.__wkHostExtension;
   assert.equal(ext2.vad.active, true, "Continuous mode should auto-restore on new session page load");
@@ -701,14 +720,71 @@ vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
   assert.equal(ext2.state.speakEnabled, true);
   assert.equal(bottomSpeakBtn.textContent, "Speak: On");
 
+  // 15. Replay button is placed as a small loudspeaker icon right after Copy message on every message (not on floating dock).
+  assert.equal(
+    dockEl.innerHTML.includes("wk-dock-replay"),
+    false,
+    "Replay button must not be placed on the floating voice dock"
+  );
+  // Build a user message and an assistant message matching @agegr/pi-web structure.
+  const userMsg = new FakeEl("div", { class: "user-message-wrap" });
+  const userText = new FakeEl("div", { class: "markdown-body markdown-user-message", textContent: "Hello assistant" });
+  const userActions = new FakeEl("div", { class: "msg-actions" });
+  const userCopyBtn = new FakeEl("button", { title: "Copy message", textContent: "Copy" });
+  userCopyBtn.style.opacity = "0";
+  userCopyBtn.style.pointerEvents = "none";
+  const userEditWrap = new FakeEl("div", { class: "edit-wrap" });
+  userActions.appendChild(userCopyBtn);
+  userActions.appendChild(userEditWrap);
+  userMsg.appendChild(userText);
+  userMsg.appendChild(userActions);
+  body.appendChild(userMsg);
+
+  const asstMsg = new FakeEl("div", { "data-message-role": "assistant" });
+  const asstDetails = new FakeEl("details");
+  asstDetails.appendChild(new FakeEl("div", { class: "markdown-body", textContent: "Hidden thinking" }));
+  const asstBody = new FakeEl("div", { class: "markdown-body", textContent: "Final answer text." });
+  const asstActions = new FakeEl("div", { class: "msg-actions" });
+  const asstCopyBtn = new FakeEl("button", { title: "Copy message", textContent: "Copy" });
+  asstCopyBtn.style.opacity = "1";
+  asstCopyBtn.style.pointerEvents = "auto";
+  const asstTime = new FakeEl("span", { textContent: "12:00" });
+  asstActions.appendChild(asstCopyBtn);
+  asstActions.appendChild(asstTime);
+  asstMsg.appendChild(asstDetails);
+  asstMsg.appendChild(asstBody);
+  asstMsg.appendChild(asstActions);
+  body.appendChild(asstMsg);
+
+  assert.equal(ext2.ensureMessageReplayButtons(), 2, "Should mount Replay icon on both messages");
+  assert.equal(ext2.ensureMessageReplayButtons(), 0, "Should be idempotent on repeated calls");
+  const userReplay = userActions.children[1];
+  assert.equal(userReplay.getAttribute("data-wk-replay"), "1", "User Replay icon must be right after Copy message");
+  assert.equal(userActions.children[2], userEditWrap);
+  assert.equal(userReplay.style.opacity, "0", "Replay icon mirrors hidden Copy button opacity");
+  assert.equal(userReplay.innerHTML.includes("<svg"), true, "Replay button must render a loudspeaker SVG icon");
+
+  const asstReplay = asstActions.children[1];
+  assert.equal(asstReplay.getAttribute("data-wk-replay"), "1", "Assistant Replay icon must be right after Copy message");
+  assert.equal(asstActions.children[2], asstTime);
+  assert.equal(asstReplay.style.opacity, "1", "Replay icon mirrors visible Copy button opacity");
+
+  const replayed = [];
+  ext2.ttsQueue.replay = (sentences) => replayed.push([...sentences]);
+  userReplay.click();
+  asstReplay.click();
+  assert.deepEqual(replayed, [["Hello assistant"], ["Final answer text."]]);
+
   console.log("JS_EXTENSION_TESTS_OK");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
 });
 """
+    harness_file = tmp_path / "harness.cjs"
+    harness_file.write_text(harness, encoding="utf-8")
     proc = subprocess.run(
-        ["node", "-e", harness, str(_EXT_JS)],
+        ["node", str(harness_file), str(_EXT_JS)],
         capture_output=True,
         text=True,
         encoding="utf-8",
