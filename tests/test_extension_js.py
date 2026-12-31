@@ -1665,3 +1665,173 @@ const wait = (ms = 35) => new Promise((r) => setTimeout(r, ms));
     )
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     assert "REPLAY_STREAM_AND_CACHE_OK" in proc.stdout
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_extract_message_text_and_js_splitter_preserve_blocks(tmp_path):
+    harness = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+function textNode(value) {
+  return { nodeType: 3, nodeValue: value };
+}
+
+class FakeEl {
+  constructor(tag, attrs = {}, childNodes = []) {
+    this.nodeType = 1;
+    this.tagName = tag.toUpperCase();
+    this.attrs = { ...attrs };
+    this.id = attrs.id || "";
+    this.parentElement = null;
+    this.style = {};
+    this.classList = {
+      _set: new Set((attrs.class || "").split(/\s+/).filter(Boolean)),
+      add(...xs) { xs.forEach((x) => this._set.add(x)); },
+      remove(...xs) { xs.forEach((x) => this._set.delete(x)); },
+      toggle(x, force) {
+        const has = this._set.has(x);
+        const next = force === undefined ? !has : Boolean(force);
+        if (next) this._set.add(x); else this._set.delete(x);
+        return next;
+      },
+      contains(x) { return this._set.has(x); },
+    };
+    this.children = [];
+    this.childNodes = [];
+    for (const ch of childNodes) {
+      this.childNodes.push(ch);
+      if (ch && ch.nodeType === 1) {
+        ch.parentElement = this;
+        this.children.push(ch);
+      }
+    }
+    this.innerHTML = "";
+    this.textContent = childNodes
+      .map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent || ""))
+      .join("");
+  }
+  get className() { return [...this.classList._set].join(" "); }
+  set className(v) { this.classList._set = new Set(String(v || "").split(/\s+/).filter(Boolean)); }
+  appendChild(ch) {
+    ch.parentElement = this;
+    this.children.push(ch);
+    this.childNodes.push(ch);
+    return ch;
+  }
+  getAttribute(k) { return this.attrs[k] ?? null; }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === "id") this.id = String(v); }
+  removeAttribute(k) { delete this.attrs[k]; }
+  addEventListener() {}
+  contains(other) {
+    let cur = other;
+    while (cur) { if (cur === this) return true; cur = cur.parentElement; }
+    return false;
+  }
+  closest(sel) {
+    let cur = this;
+    while (cur) {
+      if (sel.startsWith("#") && cur.id === sel.slice(1)) return cur;
+      const m = sel.match(/^\[([^=\]]+)="([^"]*)"\]$/);
+      if (m && cur.attrs[m[1]] === m[2]) return cur;
+      if (sel.toUpperCase() === cur.tagName) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const visit = (n) => {
+      for (const ch of n.children || []) {
+        if (sel === ".markdown-body" && ch.classList.contains("markdown-body")) out.push(ch);
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        visit(ch);
+      }
+    };
+    visit(this);
+    return out;
+  }
+  querySelector() { return new FakeEl("div"); }
+}
+
+const body = new FakeEl("body");
+const sandbox = {
+  window: null,
+  document: {
+    body,
+    head: new FakeEl("head"),
+    documentElement: { style: {} },
+    readyState: "complete",
+    createElement: (t) => new FakeEl(t),
+    getElementById: () => null,
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  },
+  navigator: {},
+  location: { origin: "http://127.0.0.1:7860", pathname: "/", reload() {} },
+  console,
+  setTimeout,
+  clearTimeout,
+  setInterval,
+  clearInterval,
+  addEventListener: () => {},
+  removeEventListener: () => {},
+  fetch: async () => ({ ok: true, status: 200, headers: { get: () => null }, json: async () => ({}) }),
+  localStorage: { getItem: () => null, setItem: () => {} },
+  sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+};
+sandbox.window = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
+const ext = sandbox.__wkHostExtension;
+
+// 1. Rendered HTML message with headings, paragraphs, lists, and a huge <pre> code block.
+const md = new FakeEl("div", { class: "markdown-body" }, [
+  new FakeEl("h2", {}, [textNode("Summary")]),
+  new FakeEl("p", {}, [textNode("First paragraph sentence.")]),
+  new FakeEl("ul", {}, [
+    new FakeEl("li", {}, [textNode("First bullet item")]),
+    new FakeEl("li", {}, [textNode("Second bullet item")]),
+  ]),
+  new FakeEl("pre", {}, [textNode("const x = 1;\nconst y = 2;\n// lots of code")]),
+  new FakeEl("p", {}, [textNode("Closing note.")]),
+]);
+const copyBtn = new FakeEl("button", { title: "Copy message" });
+const actions = new FakeEl("div", {}, [copyBtn]);
+const asstRoot = new FakeEl("div", { "data-message-role": "assistant" }, [md, actions]);
+const extracted = ext.extractMessageText(copyBtn);
+assert.equal(
+  extracted,
+  "Summary\n\nFirst paragraph sentence.\n\nFirst bullet item\n\nSecond bullet item\n\n(code omitted)\n\nClosing note."
+);
+assert.equal(extracted.includes("const x = 1"), false, "Raw <pre> code must not be spoken");
+
+// 2. JS SentenceSplitter splits on earliest boundary (sentence before \n\n) and single-newline Markdown blocks.
+const sp = new ext.SentenceSplitter();
+const emitted = sp.feed("First sentence. Second sentence.\n\n# Heading\n- Bullet one\n- Bullet two");
+const all = [...emitted, ...sp.flush()];
+assert.deepEqual(all, [
+  "First sentence.",
+  "Second sentence.",
+  "# Heading",
+  "- Bullet one",
+  "- Bullet two",
+]);
+
+console.log("EXTRACT_AND_SPLITTER_OK");
+"""
+    harness_file = tmp_path / "extract_splitter.cjs"
+    harness_file.write_text(harness, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(harness_file), str(_EXT_JS)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "EXTRACT_AND_SPLITTER_OK" in proc.stdout

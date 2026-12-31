@@ -101,8 +101,17 @@
     }
 
     _findSplit(text) {
+      const candidates = [];
       const para = text.indexOf("\n\n");
-      if (para !== -1 && para > 0) return para + 2;
+      if (para !== -1 && para > 0) candidates.push(para + 2);
+      const blockRe = /\n(?=[ \t]{0,3}(?:#{1,6}[ \t]|[-*+][ \t]|\d+[.)][ \t]|>|`{3}|~{3}))/g;
+      let bm;
+      while ((bm = blockRe.exec(text)) !== null) {
+        if (bm.index > 0 && text.slice(0, bm.index).trim()) {
+          candidates.push(bm.index + 1);
+          break;
+        }
+      }
       const re = /[.!?…]+["')\]»”]*(\s+|$)/g;
       let m;
       while ((m = re.exec(text)) !== null) {
@@ -110,9 +119,11 @@
         const end = m.index + m[0].length;
         const candidate = text.slice(0, m.index + m[0].trimEnd().length);
         if (candidate.length < 3 || ABBREV_RE.test(candidate)) continue;
-        return end;
+        candidates.push(end);
+        break;
       }
-      return -1;
+      if (!candidates.length) return -1;
+      return Math.min(...candidates);
     }
   }
 
@@ -2239,6 +2250,80 @@
     );
   }
 
+  const SPEAK_SKIP_TAGS = new Set(["SCRIPT", "STYLE", "SVG", "DETAILS", "BUTTON"]);
+  const SPEAK_PARA_TAGS = new Set([
+    "P",
+    "DIV",
+    "SECTION",
+    "ARTICLE",
+    "H1",
+    "H2",
+    "H3",
+    "H4",
+    "H5",
+    "H6",
+    "BLOCKQUOTE",
+    "UL",
+    "OL",
+  ]);
+  const SPEAK_LINE_TAGS = new Set(["LI", "TR", "DT", "DD"]);
+  const SPEAK_CELL_TAGS = new Set(["TD", "TH"]);
+
+  function collectSpeakableText(node, out) {
+    if (!node) return;
+    if (node.nodeType === 3) {
+      if (node.nodeValue) out.push(node.nodeValue);
+      return;
+    }
+    const tag = String(node.tagName || "").toUpperCase();
+    if (!tag) return;
+    if (SPEAK_SKIP_TAGS.has(tag) || node.id === "wk-host-drawer") return;
+    if (tag === "PRE") {
+      out.push("\n\n (code omitted) \n\n");
+      return;
+    }
+    if (tag === "BR") {
+      out.push("\n");
+      return;
+    }
+    if (tag === "HR") {
+      out.push("\n\n");
+      return;
+    }
+    const children = node.childNodes;
+    if (!children || !children.length) {
+      const fallback = String(node.innerText || node.textContent || "");
+      if (fallback) out.push(fallback);
+      return;
+    }
+    const isPara = SPEAK_PARA_TAGS.has(tag);
+    const isLine = SPEAK_LINE_TAGS.has(tag);
+    if (isPara) out.push("\n\n");
+    else if (isLine) out.push("\n");
+    for (let i = 0; i < children.length; i++) {
+      collectSpeakableText(children[i], out);
+    }
+    if (isPara) out.push("\n\n");
+    else if (isLine) out.push("\n");
+    else if (SPEAK_CELL_TAGS.has(tag)) out.push(" ");
+  }
+
+  function extractSpeakableElementText(el) {
+    if (!el) return "";
+    if (el.childNodes && el.childNodes.length) {
+      const parts = [];
+      collectSpeakableText(el, parts);
+      return parts
+        .join("")
+        .split(/\r?\n/)
+        .map((line) => line.replace(/[ \t]+/g, " ").trim())
+        .join("\n")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+    }
+    return String(el.innerText || el.textContent || "").trim();
+  }
+
   function extractMessageText(copyBtn) {
     if (!copyBtn) return "";
     const actionBar = copyBtn.parentElement;
@@ -2259,9 +2344,9 @@
       );
       if (nodes.length) {
         const joined = nodes
-          .map((el) => String(el.textContent || "").trim())
+          .map((el) => extractSpeakableElementText(el))
           .filter(Boolean)
-          .join("\n");
+          .join("\n\n");
         if (joined) return joined;
       }
     }
@@ -2269,10 +2354,10 @@
     const parts = [];
     for (const ch of root.children || []) {
       if (ch === actionBar || ch.tagName === "BUTTON") continue;
-      const t = String(ch.textContent || "").trim();
+      const t = extractSpeakableElementText(ch);
       if (t) parts.push(t);
     }
-    return parts.join("\n");
+    return parts.join("\n\n");
   }
 
   const REPLAY_ICON_SVG =
