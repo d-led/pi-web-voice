@@ -70,10 +70,6 @@
   transform: none;
 }
 
-#wk-voice-dock.wk-collapsed .wk-dock-item {
-  display: none !important;
-}
-
 #wk-voice-dock .wk-drag-handle {
   cursor: grab;
   color: var(--wk-muted);
@@ -116,39 +112,10 @@
   cursor: default;
 }
 
-#wk-voice-dock button.wk-primary {
-  background: var(--wk-accent);
-  color: #ffffff;
-  border-color: transparent;
-}
-
-#wk-voice-dock button.wk-recording {
-  background: var(--wk-rec);
-  color: #ffffff;
-  border-color: transparent;
-  box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.25);
-}
-
-#wk-voice-dock button.wk-danger {
-  background: rgba(220, 38, 38, 0.12);
-  color: var(--wk-rec);
-  border-color: rgba(220, 38, 38, 0.35);
-}
-
 #wk-voice-dock button.wk-active {
   background: rgba(5, 150, 105, 0.14);
   color: var(--wk-live);
   border-color: var(--wk-live);
-}
-
-#wk-voice-dock button.wk-muted {
-  opacity: 0.65;
-}
-
-#wk-voice-dock button.wk-icon-btn {
-  padding: 0 7px;
-  min-width: 26px;
-  justify-content: center;
 }
 
 #wk-voice-dock .wk-status-text {

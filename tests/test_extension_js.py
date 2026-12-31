@@ -775,6 +775,15 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
   asstReplay.click();
   assert.deepEqual(replayed, [["Hello assistant"], ["Final answer text."]]);
 
+  // 16. Floating voice dock contains ONLY the Continuous button.
+  const dockButtons = [...dockEl.innerHTML.matchAll(/<button\b[^>]*id="([^"]+)"/gi)].map((m) => m[1]);
+  assert.deepEqual(
+    dockButtons,
+    ["wk-dock-cont"],
+    "Floating panel must contain only the Continuous button"
+  );
+  assert.equal(dockEl.classList.contains("wk-collapsed"), false, "Dock must never stay collapsed");
+
   console.log("JS_EXTENSION_TESTS_OK");
 })().catch((err) => {
   console.error(err);

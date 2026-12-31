@@ -4,7 +4,6 @@
   window.__wkExtensionLoaded = true;
 
   const DOCK_POS_STORAGE_KEY = "wk_dock_position_v1";
-  const DOCK_COLLAPSED_KEY = "wk_dock_collapsed_v1";
   const CONTINUOUS_MODE_KEY = "wk_continuous_mode_v1";
 
   function readContinuousPref() {
@@ -1934,10 +1933,6 @@
       const bridgeStatus = state.statusPayload?.bridge?.status;
       dockEls.dot.className = "wk-dot" + (bridgeStatus && bridgeStatus !== "ready" ? " wk-warn" : "");
     }
-    if (dockEls.stopReplyBtn) {
-      const showStop = state.isStreaming || ttsQueue.hasActiveOrQueued;
-      dockEls.stopReplyBtn.style.display = showStop ? "inline-flex" : "none";
-    }
     dockEls.contBtn.className = "wk-dock-item" + (vad.active ? " wk-active" : "");
     dockEls.contBtn.textContent = vad.active ? "Continuous ●" : "Continuous";
   };
@@ -2204,10 +2199,8 @@
     dock.innerHTML = `
       <span class="wk-drag-handle" id="wk-dock-drag" title="Drag Voice Dock">⋮⋮</span>
       <span class="wk-dot" id="wk-dock-dot" title="Wilhelm host status"></span>
-      <button type="button" id="wk-dock-stop-reply" class="wk-danger" style="display:none" title="Abort reply & stop speech (Alt+S)">Stop reply</button>
       <button type="button" id="wk-dock-cont" class="wk-dock-item" title="Hands-free Continuous VAD (Alt+C)">Continuous</button>
       <span class="wk-status-text wk-dock-item" id="wk-dock-status">Ready</span>
-      <button type="button" id="wk-dock-collapse" class="wk-icon-btn" title="Collapse / expand Voice Dock">−</button>
     `;
     document.body.appendChild(dock);
 
@@ -2215,10 +2208,8 @@
       dock,
       dragHandle: dock.querySelector("#wk-dock-drag"),
       dot: dock.querySelector("#wk-dock-dot"),
-      stopReplyBtn: dock.querySelector("#wk-dock-stop-reply"),
       contBtn: dock.querySelector("#wk-dock-cont"),
       status: dock.querySelector("#wk-dock-status"),
-      collapseBtn: dock.querySelector("#wk-dock-collapse"),
     };
 
     const topHostBtn = document.createElement("button");
@@ -2327,20 +2318,6 @@
     }
 
     setupDockDrag(dock, dockEls.dragHandle);
-    try {
-      if (window.localStorage.getItem(DOCK_COLLAPSED_KEY) === "1") {
-        dock.classList.add("wk-collapsed");
-        dockEls.collapseBtn.textContent = "+";
-      }
-    } catch (e) {}
-
-    dockEls.collapseBtn.addEventListener("click", () => {
-      const collapsed = dock.classList.toggle("wk-collapsed");
-      dockEls.collapseBtn.textContent = collapsed ? "+" : "−";
-      try {
-        window.localStorage.setItem(DOCK_COLLAPSED_KEY, collapsed ? "1" : "0");
-      } catch (e) {}
-    });
 
     setStatus = (text) => {
       if (dockEls.status) {
@@ -2558,7 +2535,6 @@
       else void startRecording({ fromContinuous: false });
     });
     composerVoiceEls.cancelBtn.addEventListener("click", () => stopRecording({ cancel: true }));
-    dockEls.stopReplyBtn.addEventListener("click", () => void abortActiveReply());
     dockEls.contBtn.addEventListener("click", () => void toggleContinuous());
     bottomSpeakEls.btn.addEventListener("click", () => toggleSpeak(!state.speakEnabled));
     topHostEls.btn.addEventListener("click", () => setDrawerOpen(!drawer.classList.contains("open")));
