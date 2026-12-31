@@ -957,9 +957,10 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
     get: () => replayActive,
     configurable: true,
   });
-  ext2.ttsQueue.replay = (sentences) => {
-    replayed.push([...sentences]);
+  ext2.ttsQueue.replayStream = (text) => {
+    replayed.push([text]);
     replayActive = true;
+    return true;
   };
   ext2.ttsQueue.clear = () => {
     replayCleared += 1;
@@ -1220,11 +1221,11 @@ const sandbox = {
   fetch: async (url, init) => {
     const bodyText = init?.body ? JSON.parse(init.body).text : "";
     fetchCalls.push(bodyText);
-    if (url === "/wk/api/tts/synthesize") {
+    if (url === "/wk/api/tts/synthesize" || url === "/wk/api/tts/stream") {
       return {
         ok: true,
         status: 200,
-        headers: { get: () => "en" },
+        headers: { get: (k) => (String(k).toLowerCase() === "content-type" ? "audio/wav" : "en") },
         blob: async () => ({ text: bodyText }),
       };
     }
@@ -1307,3 +1308,360 @@ const flush = () => new Promise((r) => setTimeout(r, 15));
     )
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     assert "REPLAY_SWITCH_TEST_OK" in proc.stdout
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_replay_streams_pcm_and_caches_last_10_audios(tmp_path):
+    harness = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+class FakeEl {
+  constructor(tag, attrs = {}) {
+    this.tagName = tag.toUpperCase();
+    this.attrs = { ...attrs };
+    this.children = [];
+    this.parentElement = null;
+    this.style = {};
+    this.classList = {
+      _set: new Set((attrs.class || "").split(/\s+/).filter(Boolean)),
+      add(...xs) { xs.forEach((x) => this._set.add(x)); },
+      remove(...xs) { xs.forEach((x) => this._set.delete(x)); },
+      toggle(x, force) {
+        const has = this._set.has(x);
+        const next = force === undefined ? !has : Boolean(force);
+        if (next) this._set.add(x); else this._set.delete(x);
+        return next;
+      },
+      contains(x) { return this._set.has(x); },
+    };
+    this.id = attrs.id || "";
+    this.textContent = attrs.textContent || "";
+    this.innerHTML = "";
+    this.listeners = new Map();
+    this.isConnected = true;
+  }
+  get className() { return [...this.classList._set].join(" "); }
+  set className(v) { this.classList._set = new Set(String(v || "").split(/\s+/).filter(Boolean)); }
+  appendChild(ch) { ch.parentElement = this; this.children.push(ch); return ch; }
+  insertBefore(ch, ref) {
+    ch.parentElement = this;
+    const i = ref ? this.children.indexOf(ref) : -1;
+    if (i === -1) this.children.push(ch);
+    else this.children.splice(i, 0, ch);
+    return ch;
+  }
+  get nextSibling() {
+    if (!this.parentElement) return null;
+    const i = this.parentElement.children.indexOf(this);
+    return i >= 0 && i + 1 < this.parentElement.children.length ? this.parentElement.children[i + 1] : null;
+  }
+  get nextElementSibling() { return this.nextSibling; }
+  getAttribute(k) { return this.attrs[k] ?? null; }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === "id") this.id = String(v); }
+  removeAttribute(k) { delete this.attrs[k]; }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  click() {
+    for (const fn of this.listeners.get("click") || []) fn({ preventDefault() {}, stopPropagation() {} });
+  }
+  closest() { return null; }
+  querySelectorAll() { return []; }
+  querySelector() {
+    if (!this._stubs) this._stubs = new Map();
+    if (!this._stubs.has("x")) this._stubs.set("x", new FakeEl("div"));
+    return new FakeEl("div");
+  }
+}
+
+const body = new FakeEl("body");
+const document = {
+  body,
+  head: new FakeEl("head"),
+  documentElement: { style: {} },
+  readyState: "complete",
+  createElement: (tag) => new FakeEl(tag),
+  getElementById: () => null,
+  querySelectorAll: () => [],
+  querySelector: () => null,
+  addEventListener: () => {},
+  removeEventListener: () => {},
+};
+
+const scheduledSources = [];
+let ctxClosed = 0;
+let readerCancelled = 0;
+class FakeAudioContext {
+  constructor() {
+    this.state = "running";
+    this.currentTime = 0;
+    this.destination = {};
+  }
+  resume() { return Promise.resolve(); }
+  suspend() { return Promise.resolve(); }
+  close() { ctxClosed += 1; }
+  createBuffer(channels, length, sampleRate) {
+    const chData = Array.from({ length: channels }, () => new Float32Array(length));
+    return {
+      numberOfChannels: channels,
+      length,
+      sampleRate,
+      duration: length / sampleRate,
+      getChannelData: (c) => chData[c],
+    };
+  }
+  createBufferSource() {
+    const src = {
+      buffer: null,
+      onended: null,
+      startedAt: null,
+      stopped: false,
+      connect() {},
+      start(when) {
+        src.startedAt = when;
+        scheduledSources.push(src);
+        // Simulate playback ending promptly after start.
+        setTimeout(() => {
+          if (!src.stopped && src.onended) src.onended();
+        }, 5);
+      },
+      stop() { src.stopped = true; },
+    };
+    return src;
+  }
+}
+
+const createdAudioBlobs = [];
+class FakeAudio {
+  constructor(url) {
+    this.url = url;
+    this.paused = true;
+    this.ended = false;
+    this.listeners = new Map();
+    createdAudioBlobs.push(url);
+  }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+    this.listeners.get(type).add(fn);
+  }
+  removeEventListener(type, fn) { this.listeners.get(type)?.delete(fn); }
+  play() {
+    this.paused = false;
+    setTimeout(() => {
+      this.ended = true;
+      for (const fn of [...(this.listeners.get("ended") || [])]) fn();
+    }, 5);
+    return Promise.resolve();
+  }
+  pause() { this.paused = true; }
+}
+
+const blobRegistry = new Map();
+let blobId = 0;
+let streamFetchCount = 0;
+let pendingChunkResolver = null;
+let stallAfterFirstChunk = false;
+
+function makePcmStreamResponse(chunks) {
+  let idx = 0;
+  return {
+    ok: true,
+    status: 200,
+    headers: {
+      get: (k) => {
+        const lower = String(k).toLowerCase();
+        if (lower === "content-type") return "audio/pcm";
+        if (lower === "x-audio-sample-rate") return "22050";
+        if (lower === "x-audio-channels") return "1";
+        if (lower === "x-audio-sample-width") return "2";
+        if (lower === "x-detected-language") return "en";
+        return null;
+      },
+    },
+    body: {
+      getReader: () => ({
+        async read() {
+          if (idx === 1 && stallAfterFirstChunk) {
+            return await new Promise((resolve) => {
+              pendingChunkResolver = resolve;
+            });
+          }
+          if (idx >= chunks.length) return { value: undefined, done: true };
+          return { value: chunks[idx++], done: false };
+        },
+        async cancel() {
+          readerCancelled += 1;
+          if (pendingChunkResolver) {
+            const r = pendingChunkResolver;
+            pendingChunkResolver = null;
+            r({ value: undefined, done: true });
+          }
+        },
+      }),
+    },
+  };
+}
+
+class FakeBlob {
+  constructor(parts, opts = {}) {
+    this.parts = parts;
+    this.type = opts.type || "";
+    const arrays = parts.map((p) => {
+      if (ArrayBuffer.isView(p)) return new Uint8Array(p.buffer, p.byteOffset, p.byteLength);
+      if (p && typeof p.byteLength === "number") return new Uint8Array(p);
+      return new Uint8Array(0);
+    });
+    const total = arrays.reduce((a, b) => a + b.byteLength, 0);
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const a of arrays) { out.set(a, off); off += a.byteLength; }
+    this.bytes = out;
+    this.size = total;
+  }
+}
+
+const sandbox = {
+  window: null,
+  document,
+  navigator: {},
+  location: { origin: "http://127.0.0.1:7860", pathname: "/", reload() {} },
+  console,
+  setTimeout,
+  clearTimeout,
+  setInterval,
+  clearInterval,
+  addEventListener: () => {},
+  removeEventListener: () => {},
+  Promise,
+  AbortController,
+  AudioContext: FakeAudioContext,
+  Blob: FakeBlob,
+  URL: {
+    createObjectURL: (blob) => {
+      const url = `blob:cached-${++blobId}`;
+      blobRegistry.set(url, blob);
+      return url;
+    },
+    revokeObjectURL: () => {},
+  },
+  Audio: FakeAudio,
+  EventSource: class { constructor() {} addEventListener() {} close() {} },
+  fetch: async (url) => {
+    if (url === "/wk/api/tts/stream") {
+      streamFetchCount += 1;
+      // Split across an odd byte boundary (5 bytes + 3 bytes = 8 bytes = 4 Int16 frames).
+      return makePcmStreamResponse([
+        new Uint8Array([0x00, 0x10, 0x00, 0x20, 0x00]),
+        new Uint8Array([0x30, 0x00, 0x40]),
+      ]);
+    }
+    return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({}) };
+  },
+  localStorage: { getItem: () => null, setItem: () => {} },
+  sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+};
+sandbox.window = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
+const ext = sandbox.__wkHostExtension;
+const wait = (ms = 35) => new Promise((r) => setTimeout(r, ms));
+
+(async () => {
+  assert.equal(ext.REPLAY_CACHE_MAX, 10);
+
+  // 1. Streaming starts playing chunk #1 BEFORE chunk #2 arrives, and aborting does NOT cache.
+  stallAfterFirstChunk = true;
+  ext.replayMessageText("Stalled large message.");
+  await wait(25);
+  assert.equal(streamFetchCount, 1);
+  assert.equal(scheduledSources.length, 1, "Chunk #1 must start playing before stream completes");
+  assert.equal(scheduledSources[0].buffer.length, 2, "Odd trailing byte must be held back until next chunk");
+  assert.equal(ext.ttsQueue.replayCacheSize, 0, "Incomplete stream must not be cached yet");
+
+  // Abort mid-stream -> cancels reader, closes context, leaves cache empty.
+  ext.ttsQueue.clear();
+  await wait(20);
+  assert.equal(readerCancelled >= 1, true, "Stopping mid-stream must cancel reader");
+  assert.equal(ctxClosed >= 1, true, "Stopping mid-stream must close AudioContext");
+  assert.equal(ext.ttsQueue.replayCacheSize, 0, "Aborted stream must not be cached");
+
+  // 2. Full stream merges odd-byte boundary cleanly and caches a valid RIFF/WAVE Blob.
+  stallAfterFirstChunk = false;
+  scheduledSources.length = 0;
+  ext.replayMessageText("Streamed message.");
+  await wait(45);
+  assert.equal(streamFetchCount, 2);
+  assert.equal(scheduledSources.length, 2, "Both PCM chunks should be scheduled");
+  assert.equal(scheduledSources[0].buffer.length, 2);
+  assert.equal(scheduledSources[1].buffer.length, 2, "Carried byte merges with chunk #2");
+  assert.equal(ext.ttsQueue.replayCacheSize, 1);
+
+  // 3. Replaying the same message hits cache with ZERO fetch calls and plays valid WAV Blob.
+  ext.replayMessageText("Streamed message.");
+  await wait(30);
+  assert.equal(streamFetchCount, 2, "Cache hit must not hit /wk/api/tts/stream");
+  assert.equal(createdAudioBlobs.length, 1);
+  const cachedBlob = blobRegistry.get(createdAudioBlobs[0]);
+  const magic = String.fromCharCode(...cachedBlob.bytes.slice(0, 4));
+  const waveTag = String.fromCharCode(...cachedBlob.bytes.slice(8, 12));
+  assert.equal(magic, "RIFF");
+  assert.equal(waveTag, "WAVE");
+  assert.equal(cachedBlob.size, 44 + 8);
+
+  // 4. Changing voice generates a new cache key and misses.
+  ext.state.voiceChoice = "de";
+  ext.replayMessageText("Streamed message.");
+  await wait(40);
+  assert.equal(streamFetchCount, 3, "Different voice must miss cache");
+  assert.equal(ext.ttsQueue.replayCacheSize, 2);
+
+  // 5. LRU keeps strictly the last 10 rendered audios and evicts oldest on 11th.
+  ext.state.voiceChoice = "en";
+  for (let i = 1; i <= 10; i++) {
+    ext.replayMessageText(`Audio ${i}`);
+    await wait(30);
+  }
+  assert.equal(ext.ttsQueue.replayCacheSize, 10, "Cache size must cap at 10");
+
+  // Access Audio 1 (MRU) so Audio 2 becomes LRU.
+  const beforeHit = streamFetchCount;
+  ext.replayMessageText("Audio 1");
+  await wait(30);
+  assert.equal(streamFetchCount, beforeHit, "Audio 1 should be a cache hit");
+
+  // Insert Audio 11 -> evicts Audio 2 while Audio 1 remains cached.
+  ext.replayMessageText("Audio 11");
+  await wait(30);
+  assert.equal(ext.ttsQueue.replayCacheSize, 10);
+
+  const beforeCheck1 = streamFetchCount;
+  ext.replayMessageText("Audio 1");
+  await wait(30);
+  assert.equal(streamFetchCount, beforeCheck1, "MRU Audio 1 must still be cached");
+
+  const beforeCheck2 = streamFetchCount;
+  ext.replayMessageText("Audio 2");
+  await wait(30);
+  assert.equal(streamFetchCount, beforeCheck2 + 1, "LRU Audio 2 must have been evicted");
+
+  console.log("REPLAY_STREAM_AND_CACHE_OK");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    harness_file = tmp_path / "replay_stream_cache.cjs"
+    harness_file.write_text(harness, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(harness_file), str(_EXT_JS)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "REPLAY_STREAM_AND_CACHE_OK" in proc.stdout

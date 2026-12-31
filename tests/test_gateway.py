@@ -481,3 +481,139 @@ def test_tts_compress_short_circuit_pi_web_and_fallback(tmp_path):
         assert fb.json()["source"] == "fallback"
         assert fb.json()["text"] == "First sentence is concise and clear."
     state_fb.close()
+
+
+class _StreamingStubSpeaker(_StubSpeaker):
+    def __init__(self, voices_dir: Path, engine: str = "piper") -> None:
+        super().__init__(voices_dir, engine=engine)
+        self.calls: list[str] = []
+
+    def synthesize_stream(
+        self, text: str, lang: str, voice: str | None = None, engine: str | None = None
+    ):
+        self.calls.append(text)
+        yield b"\x01\x00" * 32, 22050, 1, 2
+        yield b"\x02\x00" * 32, 22050, 1, 2
+
+
+def test_gateway_tts_stream_and_lru_cache(tmp_path):
+    speaker = _StreamingStubSpeaker(tmp_path)
+    state = VoiceGatewayState(
+        voices_dir=tmp_path,
+        tts_dir=tmp_path / "tts",
+        transcriber=_StubTranscriber(),
+        speaker=speaker,
+    )
+    bridge = StaticUpstreamBridge("http://127.0.0.1:30141", probe_fn=lambda _u: True)
+    app = create_pi_web_gateway(state, bridge, http_client=_mock_upstream_client())
+
+    with TestClient(app) as client:
+        status = client.get("/wk/api/status").json()
+        assert status["tts"]["supports_streaming"] is True
+
+        res = client.post(
+            "/wk/api/tts/stream",
+            json={"text": "First line. Second line.", "voice": "en"},
+        )
+        assert res.status_code == 200
+        assert res.headers["content-type"] == "audio/pcm"
+        assert res.headers["x-audio-streaming"] == "true"
+        assert res.headers["x-audio-cache"] == "miss"
+        assert res.headers["x-audio-sample-rate"] == "22050"
+        assert len(res.content) == 2 * 2 * 32 * 2
+        assert speaker.calls == ["First line.", "Second line."]
+
+        # Cache hit serves full WAV with zero new synthesis.
+        speaker.calls.clear()
+        hit = client.post(
+            "/wk/api/tts/stream",
+            json={"text": "First line. Second line.", "voice": "en"},
+        )
+        assert hit.status_code == 200
+        assert hit.headers["content-type"] == "audio/wav"
+        assert hit.headers["x-audio-cache"] == "hit"
+        assert hit.content.startswith(b"RIFF")
+        assert speaker.calls == []
+
+        # Populate 10 entries and verify LRU eviction of the oldest.
+        for i in range(1, 11):
+            r = client.post("/wk/api/tts/stream", json={"text": f"Clip {i}.", "voice": "en"})
+            assert r.headers["x-audio-cache"] == "miss"
+        # Touch Clip 1 to promote it to MRU, then add Clip 11 (evicts Clip 2).
+        assert (
+            client.post("/wk/api/tts/stream", json={"text": "Clip 1.", "voice": "en"}).headers[
+                "x-audio-cache"
+            ]
+            == "hit"
+        )
+        assert (
+            client.post("/wk/api/tts/stream", json={"text": "Clip 11.", "voice": "en"}).headers[
+                "x-audio-cache"
+            ]
+            == "miss"
+        )
+        assert (
+            client.post("/wk/api/tts/stream", json={"text": "Clip 1.", "voice": "en"}).headers[
+                "x-audio-cache"
+            ]
+            == "hit"
+        )
+        assert (
+            client.post("/wk/api/tts/stream", json={"text": "Clip 2.", "voice": "en"}).headers[
+                "x-audio-cache"
+            ]
+            == "miss"
+        )
+    state.close()
+
+
+def test_gateway_tts_stream_proxies_remote_speech_server(tmp_path):
+    class _RemoteSpeaker(_StubSpeaker):
+        endpoint = "http://speech:7900"
+
+        def supports_streaming(self, engine: str | None = None) -> bool:
+            return True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url == httpx.URL("http://speech:7900/v1/tts/stream"):
+            return httpx.Response(
+                200,
+                headers={
+                    "content-type": "audio/pcm",
+                    "x-audio-sample-rate": "22050",
+                    "x-audio-channels": "1",
+                    "x-audio-sample-width": "2",
+                    "x-audio-streaming": "true",
+                    "x-audio-cache": "miss",
+                    "x-detected-language": "en",
+                    "x-tts-engine": "piper",
+                },
+                content=b"\x04\x00" * 16 + b"\x05\x00" * 16,
+            )
+        return httpx.Response(404)
+
+    state = VoiceGatewayState(
+        voices_dir=tmp_path,
+        tts_dir=tmp_path / "tts",
+        transcriber=_StubTranscriber(),
+        speaker=_RemoteSpeaker(tmp_path),
+    )
+    bridge = StaticUpstreamBridge("http://127.0.0.1:30141", probe_fn=lambda _u: True)
+    app = create_pi_web_gateway(
+        state, bridge, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    with TestClient(app) as client:
+        status = client.get("/wk/api/status").json()
+        assert status["tts"]["supports_streaming"] is True
+
+        res = client.post(
+            "/wk/api/tts/stream",
+            json={"text": "Stream from speech server.", "voice": "en"},
+        )
+        assert res.status_code == 200
+        assert res.headers["content-type"] == "audio/pcm"
+        assert res.headers["x-audio-streaming"] == "true"
+        assert res.headers["x-audio-cache"] == "miss"
+        assert res.headers["x-audio-sample-rate"] == "22050"
+        assert len(res.content) == 64
+    state.close()
