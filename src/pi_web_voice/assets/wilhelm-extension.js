@@ -1801,8 +1801,54 @@
     return parts.join("\n");
   }
 
+  const REPLAY_ICON_SVG =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>' +
+    '<path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>' +
+    '<path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>' +
+    "</svg>";
+
+  const REPLAY_STOP_ICON_SVG =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"></rect>' +
+    "</svg>";
+
+  let activeReplayBtn = null;
+  const replayBtnMeta = typeof WeakMap === "function" ? new WeakMap() : null;
+  const replayBtns = new Set();
+
+  function setReplayButtonVisual(btn, isReplaying) {
+    if (!btn) return;
+    btn.className = "wk-msg-replay-btn" + (isReplaying ? " wk-replaying" : "");
+    btn.setAttribute("aria-pressed", isReplaying ? "true" : "false");
+    const label = isReplaying ? "Stop replay" : "Replay message";
+    btn.setAttribute("aria-label", label);
+    btn.title = label;
+    btn.innerHTML = isReplaying ? REPLAY_STOP_ICON_SVG : REPLAY_ICON_SVG;
+    const copyBtn = replayBtnMeta ? replayBtnMeta.get(btn) : null;
+    if (copyBtn) syncReplayVisibility(copyBtn, btn);
+  }
+
+  function syncReplayButtonsState() {
+    if (activeReplayBtn && !ttsQueue.hasActiveOrQueued) {
+      activeReplayBtn = null;
+    }
+    for (const btn of replayBtns) {
+      if (btn.isConnected === false) {
+        replayBtns.delete(btn);
+        continue;
+      }
+      setReplayButtonVisual(btn, btn === activeReplayBtn);
+    }
+  }
+
   function syncReplayVisibility(copyBtn, replayBtn) {
     if (!copyBtn || !replayBtn) return;
+    if (replayBtn === activeReplayBtn) {
+      replayBtn.style.opacity = "1";
+      replayBtn.style.pointerEvents = "auto";
+      return;
+    }
     const op = copyBtn.style?.opacity;
     const pe = copyBtn.style?.pointerEvents;
     if (op === "0") {
@@ -1820,22 +1866,24 @@
   function createMessageReplayButton(copyBtn) {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "wk-msg-replay-btn";
     btn.setAttribute("data-wk-replay", "1");
-    btn.setAttribute("aria-label", "Replay message");
-    btn.title = "Replay message";
-    btn.innerHTML =
-      '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
-      '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>' +
-      '<path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>' +
-      '<path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>' +
-      "</svg>";
+    if (replayBtnMeta) replayBtnMeta.set(btn, copyBtn);
+    replayBtns.add(btn);
+    setReplayButtonVisual(btn, false);
     btn.addEventListener("click", (evt) => {
       if (evt && typeof evt.preventDefault === "function") evt.preventDefault();
       if (evt && typeof evt.stopPropagation === "function") evt.stopPropagation();
-      replayMessageText(extractMessageText(copyBtn));
+      if (activeReplayBtn === btn && ttsQueue.hasActiveOrQueued) {
+        activeReplayBtn = null;
+        ttsQueue.clear();
+        syncReplayButtonsState();
+        setStatus("Ready");
+        return;
+      }
+      const started = replayMessageText(extractMessageText(copyBtn));
+      activeReplayBtn = started ? btn : null;
+      syncReplayButtonsState();
     });
-    syncReplayVisibility(copyBtn, btn);
     if (typeof MutationObserver === "function" && (!observedCopyBtns || !observedCopyBtns.has(copyBtn))) {
       const obs = new MutationObserver(() => syncReplayVisibility(copyBtn, btn));
       try {
@@ -1941,6 +1989,7 @@
     ensureTopHostButton();
     ensureBottomSpeakButton();
     renderBottomSpeakButton();
+    syncReplayButtonsState();
     if (composerVoiceEls.talkBtn) {
       const labelEl = composerVoiceEls.talkLabel;
       if (state.recording) {

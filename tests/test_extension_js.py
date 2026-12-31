@@ -781,10 +781,48 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
   assert.equal(asstReplay.style.opacity, "1", "Replay icon mirrors visible Copy button opacity");
 
   const replayed = [];
-  ext2.ttsQueue.replay = (sentences) => replayed.push([...sentences]);
+  let replayActive = false;
+  let replayCleared = 0;
+  Object.defineProperty(ext2.ttsQueue, "hasActiveOrQueued", {
+    get: () => replayActive,
+    configurable: true,
+  });
+  ext2.ttsQueue.replay = (sentences) => {
+    replayed.push([...sentences]);
+    replayActive = true;
+  };
+  ext2.ttsQueue.clear = () => {
+    replayCleared += 1;
+    replayActive = false;
+  };
+
+  // First click starts replaying user message; button stays visible with stop state.
   userReplay.click();
+  assert.deepEqual(replayed, [["Hello assistant"]]);
+  assert.equal(userReplay.getAttribute("aria-pressed"), "true");
+  assert.equal(userReplay.getAttribute("aria-label"), "Stop replay");
+  assert.equal(userReplay.classList.contains("wk-replaying"), true);
+  assert.equal(userReplay.style.opacity, "1", "Active replay button stays visible even if copy button is hidden");
+
+  // Second click on the same Replay button stops speaking and restores icon/opacity.
+  userReplay.click();
+  assert.equal(replayCleared, 1, "Second click on same Replay button must stop TTS playback");
+  assert.equal(userReplay.getAttribute("aria-pressed"), "false");
+  assert.equal(userReplay.getAttribute("aria-label"), "Replay message");
+  assert.equal(userReplay.classList.contains("wk-replaying"), false);
+  assert.equal(userReplay.style.opacity, "0");
+
+  // Clicking a different message switches replay to that message.
+  userReplay.click();
+  assert.equal(userReplay.getAttribute("aria-pressed"), "true");
   asstReplay.click();
-  assert.deepEqual(replayed, [["Hello assistant"], ["Final answer text."]]);
+  assert.deepEqual(replayed, [["Hello assistant"], ["Hello assistant"], ["Final answer text."]]);
+  assert.equal(userReplay.getAttribute("aria-pressed"), "false");
+  assert.equal(asstReplay.getAttribute("aria-pressed"), "true");
+  // Second click on assistant message stops it.
+  asstReplay.click();
+  assert.equal(replayCleared, 2);
+  assert.equal(asstReplay.getAttribute("aria-pressed"), "false");
 
   // 16. Floating voice dock contains ONLY the Continuous button.
   const dockButtons = [...dockEl.innerHTML.matchAll(/<button\b[^>]*id="([^"]+)"/gi)].map((m) => m[1]);

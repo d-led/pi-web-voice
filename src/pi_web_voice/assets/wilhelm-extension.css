@@ -233,6 +233,10 @@ button.wk-msg-replay-btn:hover {
   color: var(--accent, var(--wk-accent));
 }
 
+button.wk-msg-replay-btn.wk-replaying {
+  color: var(--accent, var(--wk-accent));
+}
+
 /* Inline Talk / Stop & send button mounted inside Pi Web's chat composer row */
 #wk-composer-voice {
   display: inline-flex;
