@@ -1622,9 +1622,51 @@
   // 7. Draggable/Collapsible Voice Dock, Inline Composer Voice & Host Drawer UI
   // =========================================================================
   let dockEls = {};
+  let topHostEls = {};
   let composerVoiceEls = {};
   let drawerEls = {};
   let composerObserver = null;
+
+  function findToolsButton() {
+    const exact = [...document.querySelectorAll('button[data-top-panel-button="tools"]')].filter(
+      (btn) => !btn.closest("#wk-host-drawer") && !btn.closest("#wk-voice-dock")
+    );
+    if (exact.length) return exact[0];
+    const mobile = [...document.querySelectorAll('button[data-mobile-toolbar-action="tools"]')].filter(
+      (btn) => !btn.closest("#wk-host-drawer") && !btn.closest("#wk-voice-dock")
+    );
+    if (mobile.length) return mobile[0];
+    return null;
+  }
+
+  function ensureTopHostButton() {
+    const btn = topHostEls.btn;
+    if (!btn) return false;
+    const toolsBtn = findToolsButton();
+    if (!toolsBtn || !toolsBtn.parentElement) return false;
+    const isMobile = Boolean(toolsBtn.getAttribute("data-mobile-toolbar-action"));
+    btn.classList.toggle("wk-mobile", isMobile);
+    if (isMobile) {
+      btn.style.width = toolsBtn.style?.width || "40px";
+      if (topHostEls.label) topHostEls.label.style.display = "none";
+      if (topHostEls.icon) {
+        topHostEls.icon.setAttribute("width", "16");
+        topHostEls.icon.setAttribute("height", "16");
+      }
+    } else {
+      btn.style.width = "";
+      if (topHostEls.label) topHostEls.label.style.display = "";
+      if (topHostEls.icon) {
+        topHostEls.icon.setAttribute("width", "12");
+        topHostEls.icon.setAttribute("height", "12");
+      }
+    }
+    const parent = toolsBtn.parentElement;
+    if (btn.parentElement !== parent || btn.previousElementSibling !== toolsBtn || !btn.isConnected) {
+      parent.insertBefore(btn, toolsBtn.nextSibling);
+    }
+    return true;
+  }
 
   function findMainComposerRow() {
     const textarea = findComposerTextarea();
@@ -1651,6 +1693,7 @@
 
   updateDockButtons = function _updateDockButtons() {
     ensureComposerVoiceButtons();
+    ensureTopHostButton();
     if (composerVoiceEls.talkBtn) {
       const labelEl = composerVoiceEls.talkLabel;
       if (state.recording) {
@@ -1953,7 +1996,6 @@
       <button type="button" id="wk-dock-speak" class="wk-dock-item" title="Toggle spoken replies (Alt+M)">Speak: On</button>
       <button type="button" id="wk-dock-replay" class="wk-dock-item" title="Replay last assistant reply (Alt+R)">Replay</button>
       <span class="wk-status-text wk-dock-item" id="wk-dock-status">Ready</span>
-      <button type="button" id="wk-dock-host" class="wk-dock-item" title="Voice, Docker Sandbox, Host Browser & Auth (Alt+H)">⚙ Host</button>
       <button type="button" id="wk-dock-collapse" class="wk-icon-btn" title="Collapse / expand Voice Dock">−</button>
     `;
     document.body.appendChild(dock);
@@ -1967,9 +2009,29 @@
       speakBtn: dock.querySelector("#wk-dock-speak"),
       replayBtn: dock.querySelector("#wk-dock-replay"),
       status: dock.querySelector("#wk-dock-status"),
-      hostBtn: dock.querySelector("#wk-dock-host"),
       collapseBtn: dock.querySelector("#wk-dock-collapse"),
     };
+
+    const topHostBtn = document.createElement("button");
+    topHostBtn.type = "button";
+    topHostBtn.id = "wk-top-host";
+    topHostBtn.className = "wk-top-host-btn";
+    topHostBtn.setAttribute("data-top-panel-button", "wk-host");
+    topHostBtn.setAttribute("aria-label", "Host settings");
+    topHostBtn.setAttribute("aria-pressed", "false");
+    topHostBtn.title = "Voice, Docker Sandbox, Host Browser & Auth (Alt+H)";
+    topHostBtn.innerHTML =
+      '<svg class="wk-host-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0" aria-hidden="true">' +
+      '<circle cx="12" cy="12" r="3"></circle>' +
+      '<path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>' +
+      "</svg>";
+    const topHostIcon = topHostBtn.querySelector("svg");
+    const topHostLabel = document.createElement("span");
+    topHostLabel.className = "top-bar-label";
+    topHostLabel.textContent = "Host";
+    topHostBtn.appendChild(topHostLabel);
+    topHostEls = { btn: topHostBtn, icon: topHostIcon, label: topHostLabel };
+    ensureTopHostButton();
 
     const composerWrap = document.createElement("span");
     composerWrap.id = "wk-composer-voice";
@@ -2018,6 +2080,7 @@
         const run = () => {
           mountScheduled = false;
           ensureComposerVoiceButtons();
+          ensureTopHostButton();
         };
         if (typeof window.requestAnimationFrame === "function") {
           window.requestAnimationFrame(run);
@@ -2026,7 +2089,12 @@
         }
       };
       composerObserver = new MutationObserver(() => {
-        if (!composerWrap.isConnected || !composerWrap.parentElement?.classList?.contains("chat-composer-row")) {
+        const needComposer =
+          !composerWrap.isConnected || !composerWrap.parentElement?.classList?.contains("chat-composer-row");
+        const needTopHost =
+          !topHostBtn.isConnected ||
+          topHostBtn.previousElementSibling?.getAttribute?.("data-top-panel-button") !== "tools";
+        if (needComposer || needTopHost) {
           scheduleMount();
         }
       });
@@ -2228,6 +2296,10 @@
     const setDrawerOpen = (open) => {
       drawer.classList.toggle("open", open);
       backdrop.classList.toggle("open", open);
+      if (topHostEls.btn) {
+        topHostEls.btn.classList.toggle("active", open);
+        topHostEls.btn.setAttribute("aria-pressed", open ? "true" : "false");
+      }
       if (open) {
         void refreshHostStatus();
         void refreshSandboxesList();
@@ -2265,7 +2337,7 @@
     dockEls.contBtn.addEventListener("click", () => void toggleContinuous());
     dockEls.speakBtn.addEventListener("click", () => toggleSpeak(!state.speakEnabled));
     dockEls.replayBtn.addEventListener("click", () => replayLastAssistantReply());
-    dockEls.hostBtn.addEventListener("click", () => setDrawerOpen(!drawer.classList.contains("open")));
+    topHostEls.btn.addEventListener("click", () => setDrawerOpen(!drawer.classList.contains("open")));
     drawer.querySelector("#wk-drawer-close").addEventListener("click", () => setDrawerOpen(false));
     backdrop.addEventListener("click", () => setDrawerOpen(false));
 
@@ -2470,6 +2542,7 @@
       replayLastAssistantReply,
       refreshHostStatus,
       ensureComposerVoiceButtons,
+      ensureTopHostButton,
       findComposerTextarea,
       mergeComposerText,
       findComposerButtons,

@@ -57,10 +57,42 @@ class FakeEl {
     this._selEnd = end;
   }
   appendChild(child) {
+    if (child.parentElement) {
+      const prevIdx = child.parentElement.children.indexOf(child);
+      if (prevIdx !== -1) child.parentElement.children.splice(prevIdx, 1);
+    }
     child.parentElement = this;
     child.isConnected = true;
     this.children.push(child);
     return child;
+  }
+  insertBefore(child, refNode) {
+    if (child.parentElement) {
+      const prevIdx = child.parentElement.children.indexOf(child);
+      if (prevIdx !== -1) child.parentElement.children.splice(prevIdx, 1);
+    }
+    child.parentElement = this;
+    child.isConnected = true;
+    if (!refNode) {
+      this.children.push(child);
+      return child;
+    }
+    const idx = this.children.indexOf(refNode);
+    if (idx === -1) this.children.push(child);
+    else this.children.splice(idx, 0, child);
+    return child;
+  }
+  get nextSibling() {
+    if (!this.parentElement) return null;
+    const idx = this.parentElement.children.indexOf(this);
+    return idx >= 0 && idx + 1 < this.parentElement.children.length
+      ? this.parentElement.children[idx + 1]
+      : null;
+  }
+  get previousElementSibling() {
+    if (!this.parentElement) return null;
+    const idx = this.parentElement.children.indexOf(this);
+    return idx > 0 ? this.parentElement.children[idx - 1] : null;
   }
   getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
   setAttribute(k, v) { this.attrs[k] = String(v); if (k === "id") this.id = String(v); }
@@ -109,6 +141,10 @@ class FakeEl {
           if (ch.tagName === "TEXTAREA") out.push(ch);
         } else if (sel === ".chat-composer-row") {
           if (ch.classList.contains("chat-composer-row")) out.push(ch);
+        } else if (sel === 'button[data-top-panel-button="tools"]') {
+          if (ch.tagName === "BUTTON" && ch.getAttribute("data-top-panel-button") === "tools") out.push(ch);
+        } else if (sel === 'button[data-mobile-toolbar-action="tools"]') {
+          if (ch.tagName === "BUTTON" && ch.getAttribute("data-mobile-toolbar-action") === "tools") out.push(ch);
         } else if (sel.startsWith("#")) {
           if (ch.id === sel.slice(1)) out.push(ch);
         }
@@ -122,6 +158,12 @@ class FakeEl {
 }
 
 const body = new FakeEl("body");
+const topBar = new FakeEl("div", { class: "top-bar" });
+const toolsBtn = new FakeEl("button", { "data-top-panel-button": "tools", title: "Tool definitions", "aria-label": "Tool definitions", textContent: "Tools" });
+const topBarAfter = new FakeEl("div", { class: "top-bar-spacer" });
+topBar.appendChild(toolsBtn);
+topBar.appendChild(topBarAfter);
+body.appendChild(topBar);
 const shell = new FakeEl("fieldset", { class: "chat-input-shell" });
 const row = new FakeEl("div", { class: "chat-composer-row" });
 const textarea = new FakeEl("textarea", { class: "chat-input-textarea" });
@@ -468,6 +510,13 @@ vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
   assert.equal(sessionStore.get("wk_continuous_mode_v1"), "1");
 
   // Fresh page load with wk_continuous_mode_v1=1 automatically restores continuous mode on buildUi().
+  const prevTopHost = topBar.querySelector("#wk-top-host");
+  if (prevTopHost) {
+    const idx = topBar.children.indexOf(prevTopHost);
+    if (idx !== -1) topBar.children.splice(idx, 1);
+    prevTopHost.parentElement = null;
+    prevTopHost.isConnected = false;
+  }
   const reloadSandbox = { ...sandbox };
   reloadSandbox.window = reloadSandbox;
   reloadSandbox.__wkExtensionLoaded = false;
@@ -578,6 +627,32 @@ vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
     "Here is a very long detailed final explanation."
   );
   assert.deepEqual(conciseSpoken, ["Compressed final answer."]);
+
+  // 13. Host settings button is placed right after Tools on upper panel (not on floating dock).
+  assert.equal(
+    dockEl.innerHTML.includes("wk-dock-host"),
+    false,
+    "Host button must not be placed on the floating voice dock"
+  );
+  // Test against a clean top bar (simulating a single loaded extension instance on the page).
+  topBar.children = [toolsBtn, topBarAfter];
+  toolsBtn.parentElement = topBar;
+  topBarAfter.parentElement = topBar;
+  assert.equal(ext2.ensureTopHostButton(), true);
+  assert.equal(
+    topBar.children[0],
+    toolsBtn,
+    "Tools button should stay first in the upper panel"
+  );
+  const topHostBtn = topBar.children[1];
+  assert.ok(topHostBtn && topHostBtn.id === "wk-top-host", "Host button must appear right after Tools");
+  assert.equal(topBar.children[2], topBarAfter, "Following upper panel elements must stay after Host");
+  assert.equal(topHostBtn.getAttribute("aria-pressed"), "false");
+  topHostBtn.click();
+  assert.equal(topHostBtn.getAttribute("aria-pressed"), "true", "Clicking Host opens drawer and sets aria-pressed");
+  assert.equal(topHostBtn.classList.contains("active"), true);
+  topHostBtn.click();
+  assert.equal(topHostBtn.getAttribute("aria-pressed"), "false", "Clicking Host again closes drawer");
 
   console.log("JS_EXTENSION_TESTS_OK");
 })().catch((err) => {

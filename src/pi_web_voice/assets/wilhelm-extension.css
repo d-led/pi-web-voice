@@ -177,6 +177,43 @@
   background: var(--wk-rec);
 }
 
+/* Top-panel Host settings button mounted right after Pi Web's Tools button */
+button.wk-top-host-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 100%;
+  padding: 0 12px;
+  background: none;
+  border: none;
+  border-top: 2px solid transparent;
+  border-right: 1px solid var(--border, var(--wk-border));
+  cursor: pointer;
+  color: var(--text-muted, var(--wk-muted));
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 400;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: color 0.14s ease, background-color 0.14s ease, border-color 0.14s ease;
+}
+
+button.wk-top-host-btn:hover {
+  color: var(--text, var(--wk-text));
+}
+
+button.wk-top-host-btn.active {
+  background: var(--bg-selected, var(--wk-bg-elev));
+  border-top-color: var(--accent, var(--wk-accent));
+  color: var(--text, var(--wk-text));
+}
+
+button.wk-top-host-btn.wk-mobile {
+  padding: 0;
+  width: 40px;
+}
+
 /* Inline Talk / Stop & send button mounted inside Pi Web's chat composer row */
 #wk-composer-voice {
   display: inline-flex;
