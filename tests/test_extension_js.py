@@ -41,6 +41,7 @@ class FakeEl {
       contains(x) { return this._set.has(x); },
     };
     this.id = attrs.id || "";
+    this._className = attrs.class || "";
     this.value = attrs.value || "";
     this.disabled = Boolean(attrs.disabled);
     this.checked = Boolean(attrs.checked);
@@ -51,6 +52,12 @@ class FakeEl {
     this.isConnected = true;
     this._selStart = 0;
     this._selEnd = 0;
+  }
+  get className() {
+    return [...this.classList._set].join(" ");
+  }
+  set className(v) {
+    this.classList._set = new Set(String(v || "").split(/\s+/).filter(Boolean));
   }
   setSelectionRange(start, end) {
     this._selStart = start;
@@ -131,7 +138,9 @@ class FakeEl {
     const out = [];
     const visit = (node) => {
       for (const ch of node.children) {
-        if (sel === "button:not([disabled])") {
+        if (sel === "button") {
+          if (ch.tagName === "BUTTON") out.push(ch);
+        } else if (sel === "button:not([disabled])") {
           if (ch.tagName === "BUTTON" && !ch.disabled) out.push(ch);
         } else if (sel === ".chat-composer-run-label") {
           if (ch.classList.contains("chat-composer-run-label")) out.push(ch);
@@ -169,6 +178,16 @@ const row = new FakeEl("div", { class: "chat-composer-row" });
 const textarea = new FakeEl("textarea", { class: "chat-input-textarea" });
 row.appendChild(textarea);
 shell.appendChild(row);
+const bottomControls = new FakeEl("div", { class: "chat-bottom-controls" });
+const soundBtn = new FakeEl("button", {
+  "aria-label": "Enable completion sound",
+  title: "Enable completion sound",
+});
+soundBtn.style.height = "28px";
+const bottomAfter = new FakeEl("button", { "aria-label": "Other control", textContent: "More" });
+bottomControls.appendChild(soundBtn);
+bottomControls.appendChild(bottomAfter);
+shell.appendChild(bottomControls);
 body.appendChild(shell);
 
 // Keep track of submitted messages + simulated composer attachments.
@@ -653,6 +672,34 @@ vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
   assert.equal(topHostBtn.classList.contains("active"), true);
   topHostBtn.click();
   assert.equal(topHostBtn.getAttribute("aria-pressed"), "false", "Clicking Host again closes drawer");
+
+  // 14. Speak: On button is placed right after Enable completion sound on bottom panel (not on floating dock).
+  assert.equal(
+    dockEl.innerHTML.includes("wk-dock-speak"),
+    false,
+    "Speak button must not be placed on the floating voice dock"
+  );
+  bottomControls.children = [soundBtn, bottomAfter];
+  soundBtn.parentElement = bottomControls;
+  bottomAfter.parentElement = bottomControls;
+  assert.equal(ext2.ensureBottomSpeakButton(), true);
+  assert.equal(bottomControls.children[0], soundBtn);
+  const bottomSpeakBtn = bottomControls.children[1];
+  assert.ok(
+    bottomSpeakBtn && bottomSpeakBtn.id === "wk-bottom-speak",
+    "Speak button must appear right after Enable completion sound"
+  );
+  assert.equal(bottomControls.children[2], bottomAfter);
+  assert.equal(bottomSpeakBtn.textContent, "Speak: On");
+  assert.equal(bottomSpeakBtn.style.height, "28px");
+  ext2.state.speakEnabled = true;
+  bottomSpeakBtn.click();
+  assert.equal(ext2.state.speakEnabled, false);
+  assert.equal(bottomSpeakBtn.textContent, "Speak: Off");
+  assert.equal(bottomSpeakBtn.classList.contains("wk-muted"), true);
+  bottomSpeakBtn.click();
+  assert.equal(ext2.state.speakEnabled, true);
+  assert.equal(bottomSpeakBtn.textContent, "Speak: On");
 
   console.log("JS_EXTENSION_TESTS_OK");
 })().catch((err) => {

@@ -1623,9 +1623,68 @@
   // =========================================================================
   let dockEls = {};
   let topHostEls = {};
+  let bottomSpeakEls = {};
   let composerVoiceEls = {};
   let drawerEls = {};
   let composerObserver = null;
+
+  const COMPLETION_SOUND_LABELS = new Set([
+    "enable completion sound",
+    "disable completion sound",
+    "включить звук завершения",
+    "выключить звук завершения",
+    "activer le son de complétion",
+    "désactiver le son de complétion",
+    "开启完成提示音",
+    "关闭完成提示音",
+    "開啟完成提示音",
+    "關閉完成提示音",
+    "완료 알림음 켜기",
+    "완료 알림음 끄기",
+    "تفعيل صوت الاكتمال",
+    "تعطيل صوت الاكتمال",
+  ]);
+
+  function isCompletionSoundButton(el) {
+    if (!el || el.tagName !== "BUTTON") return false;
+    if (
+      el.closest("#wk-host-drawer") ||
+      el.closest("#wk-voice-dock") ||
+      el.closest("#wk-composer-voice")
+    ) {
+      return false;
+    }
+    const aria = String(el.getAttribute("aria-label") || "").trim().toLowerCase();
+    const title = String(el.getAttribute("title") || "").trim().toLowerCase();
+    return (
+      COMPLETION_SOUND_LABELS.has(aria) ||
+      COMPLETION_SOUND_LABELS.has(title) ||
+      /completion\s+sound/i.test(aria) ||
+      /completion\s+sound/i.test(title)
+    );
+  }
+
+  function findCompletionSoundButton() {
+    for (const btn of document.querySelectorAll("button")) {
+      if (isCompletionSoundButton(btn)) return btn;
+    }
+    return null;
+  }
+
+  function ensureBottomSpeakButton() {
+    const btn = bottomSpeakEls.btn;
+    if (!btn) return false;
+    const soundBtn = findCompletionSoundButton();
+    if (!soundBtn || !soundBtn.parentElement) return false;
+    if (soundBtn.style?.height) {
+      btn.style.height = soundBtn.style.height;
+    }
+    const parent = soundBtn.parentElement;
+    if (btn.parentElement !== parent || btn.previousElementSibling !== soundBtn || !btn.isConnected) {
+      parent.insertBefore(btn, soundBtn.nextSibling);
+    }
+    return true;
+  }
 
   function findToolsButton() {
     const exact = [...document.querySelectorAll('button[data-top-panel-button="tools"]')].filter(
@@ -1694,6 +1753,12 @@
   updateDockButtons = function _updateDockButtons() {
     ensureComposerVoiceButtons();
     ensureTopHostButton();
+    ensureBottomSpeakButton();
+    if (bottomSpeakEls.btn) {
+      bottomSpeakEls.btn.textContent = state.speakEnabled ? "Speak: On" : "Speak: Off";
+      bottomSpeakEls.btn.className = "wk-bottom-speak-btn" + (state.speakEnabled ? "" : " wk-muted");
+      bottomSpeakEls.btn.setAttribute("aria-pressed", state.speakEnabled ? "true" : "false");
+    }
     if (composerVoiceEls.talkBtn) {
       const labelEl = composerVoiceEls.talkLabel;
       if (state.recording) {
@@ -1725,8 +1790,6 @@
     }
     dockEls.contBtn.className = "wk-dock-item" + (vad.active ? " wk-active" : "");
     dockEls.contBtn.textContent = vad.active ? "Continuous ●" : "Continuous";
-    dockEls.speakBtn.textContent = state.speakEnabled ? "Speak: On" : "Speak: Off";
-    dockEls.speakBtn.className = "wk-dock-item" + (state.speakEnabled ? "" : " wk-muted");
   };
 
   function renderSettingsInDrawer(settingsPayload) {
@@ -1993,7 +2056,6 @@
       <span class="wk-dot" id="wk-dock-dot" title="Wilhelm host status"></span>
       <button type="button" id="wk-dock-stop-reply" class="wk-danger" style="display:none" title="Abort reply & stop speech (Alt+S)">Stop reply</button>
       <button type="button" id="wk-dock-cont" class="wk-dock-item" title="Hands-free Continuous VAD (Alt+C)">Continuous</button>
-      <button type="button" id="wk-dock-speak" class="wk-dock-item" title="Toggle spoken replies (Alt+M)">Speak: On</button>
       <button type="button" id="wk-dock-replay" class="wk-dock-item" title="Replay last assistant reply (Alt+R)">Replay</button>
       <span class="wk-status-text wk-dock-item" id="wk-dock-status">Ready</span>
       <button type="button" id="wk-dock-collapse" class="wk-icon-btn" title="Collapse / expand Voice Dock">−</button>
@@ -2006,7 +2068,6 @@
       dot: dock.querySelector("#wk-dock-dot"),
       stopReplyBtn: dock.querySelector("#wk-dock-stop-reply"),
       contBtn: dock.querySelector("#wk-dock-cont"),
-      speakBtn: dock.querySelector("#wk-dock-speak"),
       replayBtn: dock.querySelector("#wk-dock-replay"),
       status: dock.querySelector("#wk-dock-status"),
       collapseBtn: dock.querySelector("#wk-dock-collapse"),
@@ -2032,6 +2093,16 @@
     topHostBtn.appendChild(topHostLabel);
     topHostEls = { btn: topHostBtn, icon: topHostIcon, label: topHostLabel };
     ensureTopHostButton();
+
+    const bottomSpeakBtn = document.createElement("button");
+    bottomSpeakBtn.type = "button";
+    bottomSpeakBtn.id = "wk-bottom-speak";
+    bottomSpeakBtn.className = "wk-bottom-speak-btn";
+    bottomSpeakBtn.setAttribute("aria-pressed", state.speakEnabled ? "true" : "false");
+    bottomSpeakBtn.title = "Toggle spoken replies (Alt+M)";
+    bottomSpeakBtn.textContent = state.speakEnabled ? "Speak: On" : "Speak: Off";
+    bottomSpeakEls = { btn: bottomSpeakBtn };
+    ensureBottomSpeakButton();
 
     const composerWrap = document.createElement("span");
     composerWrap.id = "wk-composer-voice";
@@ -2081,6 +2152,7 @@
           mountScheduled = false;
           ensureComposerVoiceButtons();
           ensureTopHostButton();
+          ensureBottomSpeakButton();
         };
         if (typeof window.requestAnimationFrame === "function") {
           window.requestAnimationFrame(run);
@@ -2094,7 +2166,10 @@
         const needTopHost =
           !topHostBtn.isConnected ||
           topHostBtn.previousElementSibling?.getAttribute?.("data-top-panel-button") !== "tools";
-        if (needComposer || needTopHost) {
+        const needBottomSpeak =
+          !bottomSpeakBtn.isConnected ||
+          !isCompletionSoundButton(bottomSpeakBtn.previousElementSibling);
+        if (needComposer || needTopHost || needBottomSpeak) {
           scheduleMount();
         }
       });
@@ -2335,7 +2410,7 @@
     composerVoiceEls.cancelBtn.addEventListener("click", () => stopRecording({ cancel: true }));
     dockEls.stopReplyBtn.addEventListener("click", () => void abortActiveReply());
     dockEls.contBtn.addEventListener("click", () => void toggleContinuous());
-    dockEls.speakBtn.addEventListener("click", () => toggleSpeak(!state.speakEnabled));
+    bottomSpeakEls.btn.addEventListener("click", () => toggleSpeak(!state.speakEnabled));
     dockEls.replayBtn.addEventListener("click", () => replayLastAssistantReply());
     topHostEls.btn.addEventListener("click", () => setDrawerOpen(!drawer.classList.contains("open")));
     drawer.querySelector("#wk-drawer-close").addEventListener("click", () => setDrawerOpen(false));
@@ -2501,7 +2576,7 @@
           void toggleContinuous();
         } else if (key === "m") {
           evt.preventDefault();
-          dockEls.speakBtn.click();
+          toggleSpeak(!state.speakEnabled);
         } else if (key === "r") {
           evt.preventDefault();
           replayLastAssistantReply();
@@ -2543,6 +2618,7 @@
       refreshHostStatus,
       ensureComposerVoiceButtons,
       ensureTopHostButton,
+      ensureBottomSpeakButton,
       findComposerTextarea,
       mergeComposerText,
       findComposerButtons,
