@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import hmac
-import ipaddress
 import logging
 from http.cookies import SimpleCookie
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+from local_speech_server.paths import (
+    host_header_allowed as _base_host_header_allowed,
+)
+from local_speech_server.paths import (
+    is_loopback_host as _is_loopback_host,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -27,36 +33,11 @@ def host_header_allowed(
     *,
     allowed_hosts: tuple[str, ...] = (),
 ) -> bool:
-    raw = str(host_header or "").strip().lower()
-    if not raw:
-        return False
-    try:
-        parsed = urlsplit(f"http://{raw}")
-    except ValueError:
-        return False
-    if (
-        parsed.username
-        or parsed.password
-        or parsed.path not in ("", "/")
-        or parsed.query
-        or parsed.fragment
-    ):
-        return False
-    host = (parsed.hostname or "").rstrip(".")
-    if not host:
-        return False
-    if host == "localhost" or host.endswith(".localhost"):
-        return True
-    try:
-        ipaddress.ip_address(host)
-        return True
-    except ValueError:
-        pass
-    for allowed in allowed_hosts:
-        candidate = str(allowed or "").strip().lower().strip("[]").rstrip(".")
-        if candidate and host == candidate:
-            return True
-    return False
+    return _base_host_header_allowed(
+        host_header,
+        allowed_hosts=allowed_hosts,
+        allow_single_label=False,
+    )
 
 
 def _default_port(scheme: str) -> int:
@@ -150,18 +131,6 @@ class SameOriginMutationMiddleware:
                     await resp(scope, receive, send)
                     return
         await self.app(scope, receive, send)
-
-
-def _is_loopback_host(host: str) -> bool:
-    normalized = str(host or "").strip().lower()
-    if normalized.startswith("[") and normalized.endswith("]"):
-        normalized = normalized[1:-1]
-    if normalized in {"127.0.0.1", "localhost", "::1"}:
-        return True
-    try:
-        return ipaddress.ip_address(normalized).is_loopback
-    except ValueError:
-        return False
 
 
 def validate_bind_security(

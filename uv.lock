@@ -286,7 +286,7 @@ wheels = [
 [[package]]
 name = "local-speech-server"
 version = "0.1.0"
-source = { git = "https://github.com/zubtsov/local-speech-server.git#d55f8129a96c5a468844f08007247866aff0dd15" }
+source = { git = "https://github.com/zubtsov/local-speech-server.git#ec667803a7ce655f6aba3f17fb45efa7a8881b66" }
 dependencies = [
     { name = "anyio" },
     { name = "httpx" },

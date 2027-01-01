@@ -251,19 +251,18 @@ class PiWebProxy:
                 status_code=502,
             )
 
+        async def _stream_upstream_bytes():
+            try:
+                async for chunk in upstream_resp.aiter_bytes():
+                    if chunk:
+                        yield chunk
+            except httpx.HTTPError:
+                pass
+
         content_type = upstream_resp.headers.get("content-type", "")
         if "text/event-stream" in content_type.lower():
-
-            async def _stream_sse():
-                try:
-                    async for chunk in upstream_resp.aiter_bytes():
-                        if chunk:
-                            yield chunk
-                except httpx.HTTPError:
-                    pass
-
             stream_resp = _UpstreamStreamingResponse(
-                _stream_sse(),
+                _stream_upstream_bytes(),
                 upstream_resp=upstream_resp,
                 status_code=upstream_resp.status_code,
                 media_type="text/event-stream",
@@ -310,16 +309,8 @@ class PiWebProxy:
             )
             return resp
 
-        async def _stream_response():
-            try:
-                async for chunk in upstream_resp.aiter_bytes():
-                    if chunk:
-                        yield chunk
-            except httpx.HTTPError:
-                pass
-
         resp = _UpstreamStreamingResponse(
-            _stream_response(),
+            _stream_upstream_bytes(),
             upstream_resp=upstream_resp,
             status_code=upstream_resp.status_code,
             media_type=content_type or None,

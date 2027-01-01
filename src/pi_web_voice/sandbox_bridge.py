@@ -453,44 +453,7 @@ class SandboxPiWebBridge:
             gen=gen,
             host_port=host_port,
         )
-        launch_cmd = [
-            "sbx",
-            "exec",
-            "--no-progress",
-            sandbox,
-            "env",
-            "PI_WEB_HOSTNAME=0.0.0.0",
-            f"PORT={self._sandbox_port}",
-            "PI_WEB_NO_OPEN=1",
-            "PI_WEB_SKIP_VERSION_CHECK=1",
-            f"PI_WEB_ALLOWED_HOSTS={','.join(self._allowed_hosts)}",
-            f"PI_WEB_APP_NAME={self._app_name}",
-        ]
-        if pdf_proxy_bin:
-            launch_cmd.extend(
-                [
-                    "node",
-                    pdf_proxy_bin,
-                    "--pi-web-bin",
-                    pi_web_bin,
-                    "--port",
-                    str(self._sandbox_port),
-                    "--hostname",
-                    "0.0.0.0",
-                    "--no-open",
-                ]
-            )
-        else:
-            launch_cmd.extend(
-                [
-                    pi_web_bin,
-                    "--port",
-                    str(self._sandbox_port),
-                    "--hostname",
-                    "0.0.0.0",
-                    "--no-open",
-                ]
-            )
+        launch_cmd = self._build_launch_cmd(sandbox, pi_web_bin, pdf_proxy_bin)
         try:
             proc = self._popen_factory(
                 launch_cmd,
@@ -746,6 +709,55 @@ class SandboxPiWebBridge:
             or None
         )
 
+    def _build_launch_cmd(
+        self, sandbox: str, pi_web_bin: str, pdf_proxy_bin: str | None
+    ) -> list[str]:
+        cmd = [
+            "sbx",
+            "exec",
+            "--no-progress",
+            sandbox,
+            "env",
+            "PI_WEB_HOSTNAME=0.0.0.0",
+            f"PORT={self._sandbox_port}",
+            "PI_WEB_NO_OPEN=1",
+            "PI_WEB_SKIP_VERSION_CHECK=1",
+            f"PI_WEB_ALLOWED_HOSTS={','.join(self._allowed_hosts)}",
+            f"PI_WEB_APP_NAME={self._app_name}",
+        ]
+        if pdf_proxy_bin:
+            cmd.extend(
+                [
+                    "node",
+                    pdf_proxy_bin,
+                    "--pi-web-bin",
+                    pi_web_bin,
+                    "--port",
+                    str(self._sandbox_port),
+                    "--hostname",
+                    "0.0.0.0",
+                    "--no-open",
+                ]
+            )
+        else:
+            cmd.extend(
+                [
+                    pi_web_bin,
+                    "--port",
+                    str(self._sandbox_port),
+                    "--hostname",
+                    "0.0.0.0",
+                    "--no-open",
+                ]
+            )
+        return cmd
+
+    def _unpublish_port_quietly(self, sandbox: str, spec: str, *, context: str) -> None:
+        try:
+            self._run_sbx(["port", "unpublish", sandbox, spec], timeout=10.0)
+        except Exception:
+            logger.debug("Ignoring sbx port unpublish error (%s)", context, exc_info=True)
+
     def _abandon_launch(
         self,
         proc: subprocess.Popen[str],
@@ -770,10 +782,7 @@ class SandboxPiWebBridge:
             is_current = gen == self._generation and not self._closed.is_set()
         self._terminate_proc(proc)
         if owns_published and spec:
-            try:
-                self._run_sbx(["port", "unpublish", sandbox, spec], timeout=10.0)
-            except Exception:
-                logger.debug("Ignoring sbx port unpublish error during cleanup", exc_info=True)
+            self._unpublish_port_quietly(sandbox, spec, context="cleanup")
         if is_current and pi_web_bin:
             self._stop_sandbox_pi_web(sandbox, pi_web_bin, pdf_proxy_bin=pdf_proxy_bin)
 
@@ -808,10 +817,7 @@ class SandboxPiWebBridge:
                 self._published_sandbox = sandbox
                 self._published_generation = gen
         if stale:
-            try:
-                self._run_sbx(["port", "unpublish", sandbox, spec], timeout=10.0)
-            except Exception:
-                logger.debug("Ignoring stale port unpublish error", exc_info=True)
+            self._unpublish_port_quietly(sandbox, spec, context="stale")
             return False
         return True
 
@@ -938,10 +944,7 @@ class SandboxPiWebBridge:
         if proc is not None:
             self._terminate_proc(proc)
         if pub_sandbox and pub_spec:
-            try:
-                self._run_sbx(["port", "unpublish", pub_sandbox, pub_spec], timeout=10.0)
-            except Exception:
-                logger.debug("Ignoring sbx port unpublish error", exc_info=True)
+            self._unpublish_port_quietly(pub_sandbox, pub_spec, context="stop")
 
     def close(self) -> None:
         """Stop the managed sandbox ``pi-web`` process and unpublish its port."""
