@@ -20,6 +20,7 @@ EXTENSION_MODULE_ORDER: tuple[str, ...] = (
     "composer-dictation.js",
     "voice-recorder.js",
     "host-drawer.js",
+    "version-modal.js",
     "chrome-mount.js",
     "main.js",
 )

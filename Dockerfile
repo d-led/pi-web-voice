@@ -69,9 +69,43 @@ RUN uv pip install --python /app/.venv/bin/python --no-cache --no-deps . \
 FROM python:3.14-alpine AS runtime
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
-RUN mkdir -p /data
+ARG GIT_COMMIT=""
+ARG GIT_REF=""
+ARG BUILT_AT=""
+ARG DOCKER_IMAGE="ghcr.io/zubtsov/pi-web-voice"
+ARG DOCKER_TAG=""
+ARG BUILD_SOURCE=""
+ARG BUILD_RUN_ID=""
+ARG BUILD_URL=""
+ARG PIPELINE_URL="https://github.com/zubtsov/pi-web-voice/actions/workflows/publish.yml"
+RUN mkdir -p /data \
+    && /app/.venv/bin/python - <<'PY'
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+
+built_at = os.environ.get("BUILT_AT", "").strip() or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+run_id = os.environ.get("BUILD_RUN_ID", "").strip() or None
+info = {
+    "name": "pi-web-voice",
+    "git_commit": os.environ.get("GIT_COMMIT", "").strip() or None,
+    "git_ref": os.environ.get("GIT_REF", "").strip() or None,
+    "docker_image": os.environ.get("DOCKER_IMAGE", "").strip() or None,
+    "docker_tag": os.environ.get("DOCKER_TAG", "").strip() or None,
+    "docker_target": "runtime",
+    "built_at": built_at,
+    "build_source": os.environ.get("BUILD_SOURCE", "").strip() or ("ci" if run_id else "local"),
+    "repo_url": "https://github.com/zubtsov/pi-web-voice",
+    "pipeline_url": os.environ.get("PIPELINE_URL", "").strip() or None,
+    "build_run_id": run_id,
+    "build_run_url": os.environ.get("BUILD_URL", "").strip() or None,
+}
+Path("/app/build-info.json").write_text(json.dumps(info, indent=2) + "\n", "utf-8")
+PY
 
 ENV PATH="/app/.venv/bin:${PATH}" \
+    PI_WEB_VOICE_BUILD_INFO_FILE="/app/build-info.json" \
     PI_WEB_VOICE_HOST="0.0.0.0" \
     PI_WEB_VOICE_PORT="7860" \
     PI_WEB_VOICE_ALLOW_REMOTE="1" \

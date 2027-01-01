@@ -5,7 +5,10 @@
           <div class="wk-drawer-title">Wilhelm Künstlich — Host &amp; Voice</div>
           <div class="wk-drawer-sub" id="wk-drawer-sub">Local Speech · Docker Sandbox · Host Chrome MCP</div>
         </div>
-        <button type="button" class="wk-btn" id="wk-drawer-close">Close</button>
+        <div class="wk-modal-actions">
+          <button type="button" class="wk-btn" id="wk-drawer-versions" title="Component versions, Docker builds &amp; CI pipelines">Versions</button>
+          <button type="button" class="wk-btn" id="wk-drawer-close">Close</button>
+        </div>
       </div>
       <div class="wk-drawer-tabs" role="tablist">
         <button type="button" data-tab="voice" class="active">Voice &amp; Speech</button>
@@ -134,6 +137,7 @@
     onToggleOpenChange,
     onToggleSpeak,
     onToggleConcise,
+    onOpenVersions,
   }) {
     let dockerPollTimer = null;
 
@@ -409,6 +413,12 @@
     });
 
     drawer.querySelector("#wk-drawer-close").addEventListener("click", () => setOpen(false));
+    const versionsBtn = drawer.querySelector("#wk-drawer-versions");
+    if (versionsBtn) {
+      versionsBtn.addEventListener("click", () => {
+        if (typeof onOpenVersions === "function") onOpenVersions();
+      });
+    }
     backdrop.addEventListener("click", () => setOpen(false));
 
     // Voice settings handlers

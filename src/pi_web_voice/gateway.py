@@ -68,6 +68,7 @@ from pi_web_voice.security import (
     TokenAuthMiddleware,
 )
 from pi_web_voice.state import speaker_missing_engine_modules
+from pi_web_voice.version_info import collect_all_component_versions
 from pi_web_voice.voice_compress import compress_for_voice
 
 __all__ = ["SETTINGS_COOKIE_NAME", "create_pi_web_gateway"]
@@ -292,6 +293,14 @@ class _PiWebGateway:
                 },
             }
         )
+
+    async def api_version(self, _request: Request) -> Response:
+        payload = await collect_all_component_versions(
+            self._state,
+            self._bridge,
+            http_client=self._proxy.get_client(),
+        )
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     async def api_get_settings(self, request: Request) -> Response:
         await anyio.to_thread.run_sync(
@@ -953,6 +962,7 @@ def create_pi_web_gateway(
     routes = [
         Route("/wk/assets/{name:str}", gw.serve_asset, methods=["GET"]),
         Route("/wk/api/status", gw.api_status, methods=["GET"]),
+        Route("/wk/api/version", gw.api_version, methods=["GET"]),
         Route("/wk/api/settings", gw.api_get_settings, methods=["GET"]),
         Route("/wk/api/settings", gw.api_post_settings, methods=["POST"]),
         Route("/wk/api/stt/transcribe", gw.api_stt_transcribe, methods=["POST"]),

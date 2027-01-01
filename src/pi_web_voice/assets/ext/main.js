@@ -27,6 +27,7 @@
 
   let chrome = null;
   let hostDrawer = null;
+  let versionModal = null;
 
   const setStatus = (text) => {
     if (chrome) chrome.updateStatusTitle(text);
@@ -432,6 +433,7 @@
       onReplayMessage: replayMessageText,
       onStatus: setStatus,
       getDrawer: () => hostDrawer,
+      getVersionModal: () => versionModal,
       syncSendButtons: () => composer.syncSendButtonState(),
       getActiveComposerTextarea: () => composer.activeTextarea(),
     });
@@ -442,6 +444,12 @@
       updateDockButtons();
       void hostDrawer?.saveVoiceSettings({ speak: next });
     };
+
+    versionModal = createVersionModal({
+      onOpenChange: (open) => chrome.setVersionActive(open),
+    });
+
+    const openVersionModal = () => versionModal.setOpen(true);
 
     hostDrawer = createHostDrawer({
       onSettingsApplied: (settingsPayload, vals, engineLanguages) => {
@@ -469,6 +477,7 @@
         session.conciseVoice = Boolean(next);
         void hostDrawer.saveVoiceSettings({ concise_voice: session.conciseVoice });
       },
+      onOpenVersions: openVersionModal,
     });
 
     chrome.startObserver();
@@ -483,6 +492,9 @@
     );
     chrome.topContBtn.addEventListener("click", () => void toggleContinuous());
     chrome.bottomSpeakBtn.addEventListener("click", () => toggleSpeak(!session.speakEnabled));
+    chrome.versionInfoBtn.addEventListener("click", () =>
+      versionModal.setOpen(!versionModal.isOpen())
+    );
     chrome.topHostBtn.addEventListener("click", () => hostDrawer.setOpen(!hostDrawer.isOpen()));
 
     // Intercept composer Send / Steer / Follow-up clicks & Enter/submit while recording or
@@ -582,6 +594,11 @@
         else void recorder.startRecording({ fromContinuous: false });
         return;
       }
+      if (evt.key === "Escape" && versionModal?.isOpen()) {
+        evt.preventDefault();
+        versionModal.setOpen(false);
+        return;
+      }
       if (evt.key === "Escape" && recorder.recording) {
         evt.preventDefault();
         recorder.stopRecording({ cancel: true });
@@ -639,6 +656,8 @@
       ensureTopHostButton: chrome.ensureTopHostButton,
       ensureBottomSpeakButton: chrome.ensureBottomSpeakButton,
       ensureDrawerMounted: hostDrawer.ensureMounted,
+      openVersionModal,
+      closeVersionModal: () => versionModal.setOpen(false),
       findComposerTextarea,
       mergeComposerText,
       findComposerButtons,

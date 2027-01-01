@@ -36,6 +36,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Record build timestamp
+        id: build_time
+        run: echo "utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
       - name: Extract image tags and labels
         id: meta
         uses: docker/metadata-action@v5
@@ -54,5 +58,15 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            GIT_COMMIT=${{ github.sha }}
+            GIT_REF=${{ github.ref_name }}
+            BUILT_AT=${{ steps.build_time.outputs.utc }}
+            DOCKER_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+            DOCKER_TAG=${{ github.ref_name == 'main' && 'latest' || github.ref_name }}
+            BUILD_SOURCE=ci
+            BUILD_RUN_ID=${{ github.run_id }}
+            BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            PIPELINE_URL=${{ github.server_url }}/${{ github.repository }}/actions/workflows/publish.yml
           cache-from: type=gha
           cache-to: type=gha,mode=max

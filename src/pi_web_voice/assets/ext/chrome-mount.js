@@ -49,6 +49,13 @@
     '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"></rect>' +
     "</svg>";
 
+  const INFO_ICON_SVG =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<circle cx="12" cy="12" r="10"></circle>' +
+    '<line x1="12" y1="16" x2="12" y2="12"></line>' +
+    '<line x1="12" y1="8" x2="12.01" y2="8"></line>' +
+    "</svg>";
+
   function isCompletionSoundButton(el) {
     if (!el || el.tagName !== "BUTTON") return false;
     if (el.closest("#wk-host-drawer") || el.closest("#wk-composer-voice")) {
@@ -133,6 +140,7 @@
     onReplayMessage,
     onStatus,
     getDrawer,
+    getVersionModal,
     syncSendButtons,
     getActiveComposerTextarea,
   }) {
@@ -188,6 +196,16 @@
     bottomSpeakBtn.type = "button";
     bottomSpeakBtn.id = "wk-bottom-speak";
 
+    const versionInfoBtn = document.createElement("button");
+    versionInfoBtn.type = "button";
+    versionInfoBtn.id = "wk-version-btn";
+    versionInfoBtn.className = "wk-version-btn";
+    versionInfoBtn.setAttribute("aria-label", "Version info");
+    versionInfoBtn.setAttribute("aria-haspopup", "dialog");
+    versionInfoBtn.setAttribute("aria-expanded", "false");
+    versionInfoBtn.title = "Component versions, Docker builds & CI pipelines";
+    versionInfoBtn.innerHTML = INFO_ICON_SVG;
+
     const composerWrap = document.createElement("span");
     composerWrap.id = "wk-composer-voice";
     composerWrap.className = "wk-composer-voice";
@@ -234,8 +252,14 @@
     function ensureBottomSpeakButton() {
       const soundBtn = findCompletionSoundButton();
       if (!soundBtn || !soundBtn.parentElement) return false;
-      if (soundBtn.style?.height) bottomSpeakBtn.style.height = soundBtn.style.height;
-      if (soundBtn.style?.width) bottomSpeakBtn.style.width = soundBtn.style.width;
+      if (soundBtn.style?.height) {
+        bottomSpeakBtn.style.height = soundBtn.style.height;
+        versionInfoBtn.style.height = soundBtn.style.height;
+      }
+      if (soundBtn.style?.width) {
+        bottomSpeakBtn.style.width = soundBtn.style.width;
+        versionInfoBtn.style.width = soundBtn.style.width;
+      }
       const parent = soundBtn.parentElement;
       if (
         bottomSpeakBtn.parentElement !== parent ||
@@ -243,6 +267,9 @@
         !bottomSpeakBtn.isConnected
       ) {
         parent.insertBefore(bottomSpeakBtn, soundBtn.nextSibling);
+      }
+      if (versionInfoBtn.parentElement !== parent || !versionInfoBtn.isConnected) {
+        parent.appendChild(versionInfoBtn);
       }
       return true;
     }
@@ -442,6 +469,8 @@
           ensureMessageReplayButtons();
           const drawer = getDrawer();
           if (drawer) drawer.ensureMounted();
+          const versionModal = typeof getVersionModal === "function" ? getVersionModal() : null;
+          if (versionModal) versionModal.ensureMounted();
           if (isRecording() || isTranscribing()) syncSendButtons();
         };
         if (typeof window.requestAnimationFrame === "function") {
@@ -461,12 +490,21 @@
           topContBtn.previousElementSibling !== topHostBtn;
         const needBottomSpeak =
           !bottomSpeakBtn.isConnected ||
-          !isCompletionSoundButton(bottomSpeakBtn.previousElementSibling);
+          !isCompletionSoundButton(bottomSpeakBtn.previousElementSibling) ||
+          !versionInfoBtn.isConnected;
         const drawer = getDrawer();
         const needDrawer = Boolean(
           drawer &&
             ((!drawer.backdrop.isConnected || drawer.backdrop.parentElement !== document.body) ||
               (!drawer.drawer.isConnected || drawer.drawer.parentElement !== document.body))
+        );
+        const versionModal = typeof getVersionModal === "function" ? getVersionModal() : null;
+        const needVersionModal = Boolean(
+          versionModal &&
+            ((!versionModal.backdrop.isConnected ||
+              versionModal.backdrop.parentElement !== document.body) ||
+              (!versionModal.modal.isConnected ||
+                versionModal.modal.parentElement !== document.body))
         );
         let needSendArm = false;
         if (isRecording() || isTranscribing()) {
@@ -485,6 +523,7 @@
           needTopHost ||
           needBottomSpeak ||
           needDrawer ||
+          needVersionModal ||
           needSendArm ||
           hasUnmountedCopyMessageButton()
         ) {
@@ -514,6 +553,11 @@
       topHostBtn.setAttribute("aria-pressed", open ? "true" : "false");
     }
 
+    function setVersionActive(open) {
+      versionInfoBtn.classList.toggle("active", open);
+      versionInfoBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    }
+
     // Initial mount
     ensureTopHostButton();
     renderBottomSpeakButton();
@@ -525,6 +569,7 @@
       topHostBtn,
       topContBtn,
       bottomSpeakBtn,
+      versionInfoBtn,
       composerTalkBtn,
       composerCancelBtn,
       ensureTopHostButton,
@@ -532,6 +577,7 @@
       ensureComposerVoiceButtons,
       ensureMessageReplayButtons,
       setHostActive,
+      setVersionActive,
       updateStatusTitle,
       updateDockButtons,
       startObserver,

@@ -1807,3 +1807,148 @@ es.emit("message", { data: JSON.stringify({ type: "agent_start" }) });
         "BOUNDARY_CALLBACKS_OK",
         extra_args=[str(t_file), str(a_file)],
     )
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_extension_js_version_modal_opens_renders_and_closes(tmp_path):
+    harness = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const { createFakeElClass } = require(process.argv[3]);
+
+const FakeEl = createFakeElClass({ stubQuerySelector: true });
+const body = new FakeEl("body");
+const bottomControls = new FakeEl("div", { class: "chat-bottom-controls" });
+const soundBtn = new FakeEl("button", { "aria-label": "Enable completion sound", title: "Enable completion sound" });
+soundBtn.style.height = "28px";
+soundBtn.style.width = "28px";
+const bottomAfter = new FakeEl("button", { "aria-label": "Other control", textContent: "More" });
+bottomControls.appendChild(soundBtn);
+bottomControls.appendChild(bottomAfter);
+body.appendChild(bottomControls);
+
+const windowListeners = new Map();
+const fetchCalls = [];
+const sandbox = {
+  console,
+  URL,
+  setTimeout,
+  clearTimeout,
+  setInterval: () => 0,
+  clearInterval: () => {},
+  document: {
+    readyState: "complete",
+    body,
+    createElement: (tag) => new FakeEl(tag),
+    querySelectorAll: (sel) => {
+      if (sel === "button") return [soundBtn, bottomAfter];
+      return [];
+    },
+    addEventListener: () => {},
+  },
+  location: { origin: "http://127.0.0.1:7860", href: "http://127.0.0.1:7860/" },
+  navigator: {},
+  fetch: async (url) => {
+    fetchCalls.push(url);
+    if (url === "/wk/api/version") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          generated_at: "2027-01-01T18:00:00Z",
+          components: [
+            {
+              id: "pi-web-voice",
+              label: "Pi Web Voice (gateway)",
+              status: "ok",
+              version: "0.1.0",
+              git_commit: "904f15f1234567890abcdef1234567890abcdef1",
+              docker_image: "ghcr.io/zubtsov/pi-web-voice",
+              docker_tag: "latest",
+              build_source: "ci",
+              commit_url: "https://github.com/zubtsov/pi-web-voice/commit/904f15f1234567890abcdef1234567890abcdef1",
+              pipeline_url: "https://github.com/zubtsov/pi-web-voice/actions/workflows/publish.yml",
+              build_run_id: "53164",
+              build_run_url: "https://github.com/zubtsov/pi-web-voice/actions/runs/53164",
+              repo_url: "https://github.com/zubtsov/pi-web-voice",
+            },
+            {
+              id: "evil",
+              label: "<script>alert(1)</script>",
+              status: "error",
+              pipeline_url: "javascript:alert(1)",
+            },
+          ],
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  },
+  addEventListener: (type, fn) => {
+    const arr = windowListeners.get(type) || [];
+    arr.push(fn);
+    windowListeners.set(type, arr);
+  },
+};
+sandbox.window = sandbox;
+vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
+
+(async () => {
+  // Bottom controls keep soundBtn (0), bottomSpeakBtn (1), bottomAfter (2), versionBtn (3).
+  assert.equal(bottomControls.children[0], soundBtn);
+  assert.equal(bottomControls.children[2], bottomAfter);
+  const versionBtn = bottomControls.children[3];
+  assert.equal(versionBtn.id, "wk-version-btn");
+
+  const modal = body.children.find((el) => el.id === "wk-version-modal");
+  const backdrop = body.children.find((el) => el.id === "wk-version-backdrop");
+  assert.ok(modal, "version modal must be mounted on body");
+  assert.ok(backdrop, "version backdrop must be mounted on body");
+  assert.equal(modal.classList.contains("open"), false);
+
+  const modalBody = modal.querySelector("#wk-version-body");
+  const closeBtn = modal.querySelector("#wk-version-close");
+  assert.ok(modalBody && closeBtn);
+
+  // Open via version button click.
+  versionBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(modal.classList.contains("open"), true);
+  assert.equal(backdrop.classList.contains("open"), true);
+  assert.equal(versionBtn.getAttribute("aria-expanded"), "true");
+  assert.ok(fetchCalls.includes("/wk/api/version"));
+  assert.ok(modalBody.innerHTML.includes("904f15f"));
+  assert.ok(modalBody.innerHTML.includes("publish.yml"));
+  assert.ok(modalBody.innerHTML.includes("Build #53164"));
+  assert.ok(!modalBody.innerHTML.includes("<script>"), "label must be HTML-escaped");
+  assert.ok(!modalBody.innerHTML.includes("javascript:"), "unsafe links must be stripped");
+
+  // Close via close button.
+  closeBtn.click();
+  assert.equal(modal.classList.contains("open"), false);
+  assert.equal(versionBtn.getAttribute("aria-expanded"), "false");
+
+  // Reopen and close via Escape key.
+  versionBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(modal.classList.contains("open"), true);
+  for (const fn of windowListeners.get("keydown") || []) {
+    fn({ key: "Escape", preventDefault: () => {} });
+  }
+  assert.equal(modal.classList.contains("open"), false);
+
+  // Reopen and close via backdrop click.
+  versionBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(modal.classList.contains("open"), true);
+  backdrop.click();
+  assert.equal(modal.classList.contains("open"), false);
+
+  console.log("VERSION_MODAL_OK");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    _run_node_harness(tmp_path, "version_modal.cjs", harness, "VERSION_MODAL_OK")
