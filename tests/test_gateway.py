@@ -86,10 +86,13 @@ def _mock_upstream_client() -> httpx.AsyncClient:
 
 
 def test_html_injection_is_idempotent():
-    raw = b"<html><body><p>Hi</p></body></html>"
+    raw = b'<html><head><script src="/_next/static/app.js" async=""></script></head><body><p>Hi</p></body></html>'
     once = inject_extension_assets(raw)
     assert b"/wk/assets/wilhelm-extension.js" in once
     assert b"/wk/assets/wilhelm-extension.css" in once
+    # Do not mutate <head>, which triggers React hydration mismatch (#418) in Next.js App Router.
+    assert once.index(b"</head>") < once.index(b"/wk/assets/wilhelm-extension.js")
+    assert once.index(b"/wk/assets/wilhelm-extension.css") < once.index(b"</body>")
     assert inject_extension_assets(once) == once
     assert should_inject_html("/", "text/html; charset=utf-8") is True
     assert should_inject_html("/api/test", "text/html") is False

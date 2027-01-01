@@ -1240,10 +1240,20 @@
     }
   }
 
+  const AGENT_EVENTS_RE = /\/api\/agent\/([^/?#]+)\/events/;
+
+  function registerAgentStream(sessionId, streamToken) {
+    state.activeEventSource = streamToken;
+    if (sessionId !== state.activeSessionId) {
+      state.activeSessionId = sessionId;
+      ttsQueue.clear();
+      vad.onSessionChanged();
+    }
+  }
+
   // Intercept Pi Web's EventSource streams for /api/agent/<id>/events.
   if (typeof window.EventSource === "function") {
     const NativeEventSource = window.EventSource;
-    const AGENT_EVENTS_RE = /\/api\/agent\/([^/?#]+)\/events/;
 
     function PatchedEventSource(url, init) {
       const es = new NativeEventSource(url, init);
@@ -1251,12 +1261,7 @@
         const match = String(url || "").match(AGENT_EVENTS_RE);
         if (match) {
           const sessionId = decodeURIComponent(match[1]);
-          state.activeEventSource = es;
-          if (sessionId !== state.activeSessionId) {
-            state.activeSessionId = sessionId;
-            ttsQueue.clear();
-            vad.onSessionChanged();
-          }
+          registerAgentStream(sessionId, es);
           es.addEventListener("message", (evt) => {
             try {
               handleAgentEvent(sessionId, JSON.parse(evt.data), es);
@@ -1271,6 +1276,75 @@
     PatchedEventSource.OPEN = NativeEventSource.OPEN;
     PatchedEventSource.CLOSED = NativeEventSource.CLOSED;
     window.EventSource = PatchedEventSource;
+  }
+
+  // Intercept Pi Web's SharedWorker SSE multiplexer (pi-web-streams) for /api/agent/<id>/events.
+  if (typeof window.SharedWorker === "function") {
+    const NativeSharedWorker = window.SharedWorker;
+
+    function PatchedSharedWorker(url, options) {
+      const worker =
+        arguments.length >= 2
+          ? new NativeSharedWorker(url, options)
+          : new NativeSharedWorker(url);
+      try {
+        const port = worker?.port;
+        if (
+          port &&
+          typeof port.postMessage === "function" &&
+          typeof port.addEventListener === "function"
+        ) {
+          const streams = new Map();
+          let listening = false;
+          const ensureListener = () => {
+            if (listening) return;
+            listening = true;
+            port.addEventListener("message", (evt) => {
+              const msg = evt?.data;
+              if (!msg || typeof msg !== "object" || msg.stream === undefined) return;
+              const entry = streams.get(msg.stream);
+              if (!entry) return;
+              if (msg.kind === "close") {
+                streams.delete(msg.stream);
+                return;
+              }
+              if (
+                msg.kind === "message" &&
+                (!msg.type || msg.type === "message") &&
+                typeof msg.data === "string"
+              ) {
+                try {
+                  handleAgentEvent(entry.sessionId, JSON.parse(msg.data), entry.token);
+                } catch (e) {}
+              }
+            });
+          };
+          const nativePostMessage = port.postMessage;
+          port.postMessage = function patchedPostMessage(msg, ...rest) {
+            try {
+              if (msg && typeof msg === "object") {
+                if (typeof msg.url === "string" && msg.open !== undefined) {
+                  const match = msg.url.match(AGENT_EVENTS_RE);
+                  if (match) {
+                    const sessionId = decodeURIComponent(match[1]);
+                    const token = {};
+                    streams.set(msg.open, { sessionId, token });
+                    ensureListener();
+                    registerAgentStream(sessionId, token);
+                  }
+                } else if (msg.close !== undefined) {
+                  streams.delete(msg.close);
+                }
+              }
+            } catch (e) {}
+            return nativePostMessage.call(this, msg, ...rest);
+          };
+        }
+      } catch (e) {}
+      return worker;
+    }
+    PatchedSharedWorker.prototype = NativeSharedWorker.prototype;
+    window.SharedWorker = PatchedSharedWorker;
   }
 
   // Intercept Pi Web's fetch calls to /api/agent/* for instant abort-silence.
@@ -2970,6 +3044,26 @@
     };
     ensureComposerVoiceButtons();
 
+    function ensureDrawerMounted() {
+      if (!document.body) return false;
+      let changed = false;
+      if (
+        drawerEls.backdrop &&
+        (!drawerEls.backdrop.isConnected || drawerEls.backdrop.parentElement !== document.body)
+      ) {
+        document.body.appendChild(drawerEls.backdrop);
+        changed = true;
+      }
+      if (
+        drawerEls.drawer &&
+        (!drawerEls.drawer.isConnected || drawerEls.drawer.parentElement !== document.body)
+      ) {
+        document.body.appendChild(drawerEls.drawer);
+        changed = true;
+      }
+      return changed;
+    }
+
     if (typeof MutationObserver === "function") {
       let mountScheduled = false;
       const scheduleMount = () => {
@@ -2981,6 +3075,7 @@
           ensureTopHostButton();
           ensureBottomSpeakButton();
           ensureMessageReplayButtons();
+          ensureDrawerMounted();
           if (state.recording || state.transcribing) syncComposerSendButtonState();
         };
         if (typeof window.requestAnimationFrame === "function") {
@@ -3000,6 +3095,15 @@
         const needBottomSpeak =
           !bottomSpeakBtn.isConnected ||
           !isCompletionSoundButton(bottomSpeakBtn.previousElementSibling);
+        const needDrawer =
+          Boolean(
+            drawerEls.backdrop &&
+              (!drawerEls.backdrop.isConnected || drawerEls.backdrop.parentElement !== document.body)
+          ) ||
+          Boolean(
+            drawerEls.drawer &&
+              (!drawerEls.drawer.isConnected || drawerEls.drawer.parentElement !== document.body)
+          );
         let needSendArm = false;
         if (state.recording || state.transcribing) {
           const ta = (state.dictation && resolveSessionTextarea(state.dictation)) || findComposerTextarea();
@@ -3010,7 +3114,14 @@
             );
           }
         }
-        if (needComposer || needTopHost || needBottomSpeak || needSendArm || hasUnmountedCopyMessageButton()) {
+        if (
+          needComposer ||
+          needTopHost ||
+          needBottomSpeak ||
+          needDrawer ||
+          needSendArm ||
+          hasUnmountedCopyMessageButton()
+        ) {
           scheduleMount();
         }
       });
@@ -3197,6 +3308,7 @@
     };
 
     const setDrawerOpen = (open) => {
+      if (open) ensureDrawerMounted();
       drawer.classList.toggle("open", open);
       backdrop.classList.toggle("open", open);
       if (topHostEls.btn) {
@@ -3531,6 +3643,7 @@
       syncComposerSendButtonState,
       ensureTopHostButton,
       ensureBottomSpeakButton,
+      ensureDrawerMounted,
       findComposerTextarea,
       mergeComposerText,
       findComposerButtons,

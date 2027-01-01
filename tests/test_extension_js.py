@@ -1836,3 +1836,279 @@ console.log("EXTRACT_AND_SPLITTER_OK");
     )
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     assert "EXTRACT_AND_SPLITTER_OK" in proc.stdout
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_shared_worker_agent_events_trigger_spoken_replies(tmp_path):
+    harness = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+class FakeEl {
+  constructor(tag) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.children = [];
+    this.parentElement = null;
+    this.style = {};
+    this.classList = { add() {}, remove() {}, toggle() {}, contains() { return false; } };
+    this.isConnected = true;
+    this.attrs = {};
+  }
+  appendChild(ch) { ch.parentElement = this; ch.isConnected = true; this.children.push(ch); return ch; }
+  insertBefore(ch, ref) { ch.parentElement = this; ch.isConnected = true; this.children.push(ch); return ch; }
+  getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  removeAttribute(k) { delete this.attrs[k]; }
+  addEventListener() {}
+  removeEventListener() {}
+  closest() { return null; }
+  querySelector() { return new FakeEl("button"); }
+  querySelectorAll() { return []; }
+}
+
+const body = new FakeEl("body");
+const sentToWorker = [];
+let lastWorkerPort = null;
+
+class FakePort {
+  constructor() {
+    this.listeners = new Map();
+    this.onmessage = null;
+  }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  postMessage(msg) {
+    sentToWorker.push(msg);
+  }
+  emitFromWorker(data) {
+    const evt = { data };
+    if (this.onmessage) this.onmessage(evt);
+    for (const fn of this.listeners.get("message") || []) fn(evt);
+  }
+}
+
+class FakeSharedWorker {
+  constructor(url, options) {
+    this.url = url;
+    this.options = options;
+    this.port = new FakePort();
+    lastWorkerPort = this.port;
+  }
+}
+
+const ttsRequests = [];
+const sandbox = {
+  window: null,
+  document: {
+    body,
+    head: new FakeEl("head"),
+    documentElement: { style: {} },
+    readyState: "complete",
+    createElement: (t) => new FakeEl(t),
+    getElementById: () => null,
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  },
+  navigator: {},
+  location: { origin: "http://127.0.0.1:7860", pathname: "/", reload() {} },
+  console,
+  setTimeout,
+  clearTimeout,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  addEventListener: () => {},
+  removeEventListener: () => {},
+  SharedWorker: FakeSharedWorker,
+  EventSource: class FakeEventSource {
+    constructor() { throw new Error("EventSource should not be used when SharedWorker is available"); }
+  },
+  AbortController: class AbortController {
+    constructor() { this.signal = { aborted: false }; }
+    abort() { this.signal.aborted = true; }
+  },
+  Audio: class FakeAudio {
+    constructor() { this.paused = false; this.ended = false; this._listeners = new Map(); }
+    addEventListener(t, fn) { this._listeners.set(t, fn); }
+    removeEventListener(t) { this._listeners.delete(t); }
+    pause() { this.paused = true; }
+    async play() {
+      this.ended = true;
+      const fn = this._listeners.get("ended");
+      if (fn) fn();
+    }
+  },
+  URL: {
+    createObjectURL: () => "blob:fake",
+    revokeObjectURL: () => {},
+  },
+  fetch: async (url, init) => {
+    if (url === "/wk/api/tts/synthesize") {
+      ttsRequests.push(JSON.parse(init.body));
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (k) => (k === "X-Detected-Language" ? "en" : null) },
+        blob: async () => ({ size: 12 }),
+      };
+    }
+    return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({}) };
+  },
+  localStorage: { getItem: () => null, setItem: () => {} },
+  sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+};
+sandbox.window = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
+const ext = sandbox.__wkHostExtension;
+ext.state.speakEnabled = true;
+
+(async () => {
+  const worker = new sandbox.SharedWorker("http://127.0.0.1:7860/_next/static/chunks/pi-web-streams.js", {
+    name: "pi-web-streams",
+  });
+  assert.equal(worker instanceof FakeSharedWorker, true);
+  const port = worker.port;
+  assert.equal(port, lastWorkerPort);
+
+  // Open an agent events stream and an unrelated stream through the SharedWorker port.
+  port.postMessage({ open: 1, url: "/api/agent/sess-1/events?holder=tab-1&outputDeltas=1&deferImages=1" });
+  port.postMessage({ open: 2, url: "/api/sessions/events" });
+  assert.equal(sentToWorker.length, 2);
+  assert.equal(ext.state.activeSessionId, "sess-1");
+
+  // Unrelated stream messages must be ignored.
+  port.emitFromWorker({
+    stream: 2,
+    kind: "message",
+    type: "message",
+    data: JSON.stringify({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", delta: "Should not speak." },
+    }),
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(ttsRequests.length, 0);
+
+  // Assistant streaming events on stream 1 must trigger TTS synthesis.
+  port.emitFromWorker({ stream: 1, kind: "open" });
+  port.emitFromWorker({
+    stream: 1,
+    kind: "message",
+    type: "message",
+    data: JSON.stringify({ type: "message_start", message: { role: "assistant" } }),
+  });
+  port.emitFromWorker({
+    stream: 1,
+    kind: "message",
+    type: "message",
+    data: JSON.stringify({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", delta: "Something! " },
+    }),
+  });
+  port.emitFromWorker({
+    stream: 1,
+    kind: "message",
+    type: "message",
+    data: JSON.stringify({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", delta: "What's on your mind?" },
+    }),
+  });
+  port.emitFromWorker({
+    stream: 1,
+    kind: "message",
+    type: "message",
+    data: JSON.stringify({ type: "message_end", message: { role: "assistant" } }),
+  });
+  port.emitFromWorker({
+    stream: 1,
+    kind: "message",
+    type: "message",
+    data: JSON.stringify({ type: "agent_settled" }),
+  });
+
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(
+    ttsRequests.map((r) => r.text),
+    ["Something!", "What's on your mind?"]
+  );
+
+  // Opening a new agent stream supersedes the old one; late events from stream 1 are ignored.
+  port.postMessage({ open: 3, url: "/api/agent/sess-2/events?holder=tab-1&outputDeltas=1" });
+  assert.equal(ext.state.activeSessionId, "sess-2");
+  port.emitFromWorker({
+    stream: 1,
+    kind: "message",
+    type: "message",
+    data: JSON.stringify({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", delta: "Stale session reply." },
+    }),
+  });
+  port.emitFromWorker({
+    stream: 1,
+    kind: "message",
+    type: "message",
+    data: JSON.stringify({ type: "agent_end" }),
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(ttsRequests.length, 2);
+
+  // Closing stream 3 stops forwarding further events from it.
+  port.postMessage({ close: 3 });
+  port.emitFromWorker({
+    stream: 3,
+    kind: "message",
+    type: "message",
+    data: JSON.stringify({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", delta: "After close." },
+    }),
+  });
+  port.emitFromWorker({
+    stream: 3,
+    kind: "message",
+    type: "message",
+    data: JSON.stringify({ type: "agent_end" }),
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(ttsRequests.length, 2);
+
+  // If React hydration detaches #wk-drawer-backdrop / #wk-host-drawer, ensureDrawerMounted re-attaches them.
+  const drawerEl = body.children.find((ch) => ch.id === "wk-host-drawer");
+  const backdropEl = body.children.find((ch) => ch.id === "wk-drawer-backdrop");
+  assert.ok(drawerEl && backdropEl, "Drawer and backdrop must be mounted initially");
+  drawerEl.parentElement = null;
+  drawerEl.isConnected = false;
+  backdropEl.parentElement = null;
+  backdropEl.isConnected = false;
+  body.children = body.children.filter((ch) => ch !== drawerEl && ch !== backdropEl);
+  assert.equal(ext.ensureDrawerMounted(), true);
+  assert.equal(drawerEl.parentElement, body);
+  assert.equal(backdropEl.parentElement, body);
+  assert.equal(ext.ensureDrawerMounted(), false);
+
+  console.log("SHARED_WORKER_OK");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    harness_file = tmp_path / "shared_worker.cjs"
+    harness_file.write_text(harness, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(harness_file), str(_EXT_JS)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "SHARED_WORKER_OK" in proc.stdout
