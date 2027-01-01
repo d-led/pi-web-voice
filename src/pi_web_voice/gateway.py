@@ -54,6 +54,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
+from pi_web_voice.assets_bundle import ASSETS_DIR, build_extension_js
 from pi_web_voice.preferences import (
     SETTINGS_COOKIE_NAME,
     VOICE_TEST_SAMPLES,
@@ -71,7 +72,7 @@ from pi_web_voice.voice_compress import compress_for_voice
 
 __all__ = ["SETTINGS_COOKIE_NAME", "create_pi_web_gateway"]
 
-_ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+_ASSETS_DIR = ASSETS_DIR
 _MAX_AUDIO_UPLOAD_BYTES = MAX_AUDIO_UPLOAD_BYTES
 _MAX_JSON_BODY_BYTES = MAX_JSON_BODY_BYTES
 _MAX_PROXY_BODY_BYTES = 120 * 1024 * 1024
@@ -168,15 +169,17 @@ class _PiWebGateway:
             getattr(self._state.speaker, "synthesize_stream", None)
         )
 
-    def _tts_cache_key(self, clean_text: str, lang: str, engine: str) -> tuple[str, ...]:
+    def _selected_voice(self, lang: str, engine: str) -> str:
         selected_fn = getattr(self._state.speaker, "selected_filename", None)
-        voice_key = ""
-        if callable(selected_fn):
-            try:
-                voice_key = str(selected_fn(lang, engine=engine) or "").strip().lower()
-            except TypeError:
-                voice_key = str(selected_fn(lang) or "").strip().lower()
-        return (clean_text, lang, engine, voice_key)
+        if not callable(selected_fn):
+            return ""
+        try:
+            return str(selected_fn(lang, engine=engine) or "").strip()
+        except TypeError:
+            return str(selected_fn(lang) or "").strip()
+
+    def _tts_cache_key(self, clean_text: str, lang: str, engine: str) -> tuple[str, ...]:
+        return (clean_text, lang, engine, self._selected_voice(lang, engine).lower())
 
     def _resolve_tts_lang(self, payload: dict[str, Any], clean: str) -> str:
         explicit_language = str(payload.get("language") or "").strip().lower()
@@ -201,6 +204,16 @@ class _PiWebGateway:
         media = _ALLOWED_ASSETS.get(name)
         if media is None:
             return JSONResponse({"error": "Not found"}, status_code=404)
+        if name == "wilhelm-extension.js":
+            try:
+                content = build_extension_js()
+            except FileNotFoundError:
+                return JSONResponse({"error": "Asset missing"}, status_code=404)
+            return Response(
+                content=content,
+                media_type=media,
+                headers={"Cache-Control": "no-store"},
+            )
         asset_path = _ASSETS_DIR / name
         if not asset_path.is_file():
             return JSONResponse({"error": "Asset missing"}, status_code=404)
@@ -338,9 +351,9 @@ class _PiWebGateway:
             if form.get("voice"):
                 voice_choice = str(form.get("voice"))
             if form.get("speak") is not None:
-                speak_flag = str(form.get("speak")).lower() in ("1", "true", "yes", "on")
+                speak_flag = parse_bool(form.get("speak"))
             if form.get("partial") is not None:
-                partial_flag = str(form.get("partial")).lower() in ("1", "true", "yes", "on")
+                partial_flag = parse_bool(form.get("partial"))
         else:
             payload, err = await read_json_object(
                 request,
@@ -571,13 +584,7 @@ class _PiWebGateway:
     async def _proxy_remote_tts_stream(self, req: dict[str, Any], endpoint: str) -> Response:
         lang = req["lang"]
         engine = req["engine"]
-        selected_fn = getattr(self._state.speaker, "selected_filename", None)
-        selected_voice = None
-        if callable(selected_fn):
-            try:
-                selected_voice = selected_fn(lang, engine=engine) or None
-            except TypeError:
-                selected_voice = selected_fn(lang) or None
+        selected_voice = self._selected_voice(lang, engine) or None
         client = self._proxy.get_client()
         upstream_url = f"{str(endpoint).rstrip('/')}/v1/tts/stream"
         try:
@@ -594,9 +601,7 @@ class _PiWebGateway:
             )
             upstream_resp = await client.send(upstream_req, stream=True)
         except httpx.HTTPError as exc:
-            return JSONResponse(
-                {"error": f"Could not reach speech server: {exc}"}, status_code=502
-            )
+            return JSONResponse({"error": f"Could not reach speech server: {exc}"}, status_code=502)
 
         passthrough_headers: dict[str, str] = {"Cache-Control": "no-store"}
         for hdr in (

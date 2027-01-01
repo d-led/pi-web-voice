@@ -162,8 +162,6 @@ class PiWebProxy:
             )
         return self._client
 
-    _get_client = get_client
-
     async def aclose(self) -> None:
         if self._owns_client and self._client is not None:
             await self._client.aclose()
@@ -206,7 +204,7 @@ class PiWebProxy:
             else:
                 target_url += "?" + raw_query
 
-        client = self._get_client()
+        client = self.get_client()
         fwd_headers = rewrite_upstream_headers(request, upstream_base)
         content_length = request.headers.get("content-length")
         has_body = request.method not in ("GET", "HEAD") and (

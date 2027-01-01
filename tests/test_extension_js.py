@@ -1,4 +1,4 @@
-"""Node-backed unit tests for ``assets/wilhelm-extension.js`` composer & steering behavior."""
+"""Node-backed unit tests for the Wilhelm extension JS modules and bundle."""
 
 from __future__ import annotations
 
@@ -8,9 +8,37 @@ from pathlib import Path
 
 import pytest
 
-_EXT_JS = (
-    Path(__file__).resolve().parents[1] / "src" / "pi_web_voice" / "assets" / "wilhelm-extension.js"
+from pi_web_voice.assets_bundle import (
+    EXTENSION_MODULE_ORDER,
+    EXTENSION_MODULES_DIR,
+    build_extension_js,
 )
+
+_DOM_HARNESS = Path(__file__).resolve().parent / "extension_dom_harness.cjs"
+
+
+def _run_node_harness(
+    tmp_path: Path,
+    name: str,
+    harness: str,
+    expected_marker: str,
+    *,
+    extra_args: list[str] | None = None,
+) -> None:
+    bundle_file = tmp_path / "wilhelm-extension.js"
+    bundle_file.write_bytes(build_extension_js())
+    harness_file = tmp_path / name
+    harness_file.write_text(harness, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(harness_file), str(bundle_file), str(_DOM_HARNESS), *(extra_args or ())],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert expected_marker in proc.stdout
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
@@ -19,192 +47,10 @@ def test_extension_js_appends_to_composer_and_gracefully_steers(tmp_path):
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
+const { createFakeElClass } = require(process.argv[3]);
 
-// Minimal DOM harness implementing just what wilhelm-extension.js uses.
-class FakeEl {
-  constructor(tag, attrs = {}) {
-    this.tagName = tag.toUpperCase();
-    this.attrs = { ...attrs };
-    this.children = [];
-    this.parentElement = null;
-    this.style = {};
-    this.classList = {
-      _set: new Set((attrs.class || "").split(/\s+/).filter(Boolean)),
-      add(...xs) { xs.forEach((x) => this._set.add(x)); },
-      remove(...xs) { xs.forEach((x) => this._set.delete(x)); },
-      toggle(x, force) {
-        const has = this._set.has(x);
-        const next = force === undefined ? !has : Boolean(force);
-        if (next) this._set.add(x); else this._set.delete(x);
-        return next;
-      },
-      contains(x) { return this._set.has(x); },
-    };
-    this.id = attrs.id || "";
-    this._className = attrs.class || "";
-    this.value = attrs.value || "";
-    this.disabled = Boolean(attrs.disabled);
-    this.checked = Boolean(attrs.checked);
-    this.textContent = attrs.textContent || "";
-    this.innerHTML = "";
-    this.listeners = new Map();
-    this.clicked = 0;
-    this.isConnected = true;
-    this._selStart = 0;
-    this._selEnd = 0;
-  }
-  get className() {
-    return [...this.classList._set].join(" ");
-  }
-  set className(v) {
-    this.classList._set = new Set(String(v || "").split(/\s+/).filter(Boolean));
-  }
-  setSelectionRange(start, end) {
-    this._selStart = start;
-    this._selEnd = end;
-  }
-  appendChild(child) {
-    if (child.parentElement) {
-      const prevIdx = child.parentElement.children.indexOf(child);
-      if (prevIdx !== -1) child.parentElement.children.splice(prevIdx, 1);
-    }
-    child.parentElement = this;
-    child.isConnected = true;
-    this.children.push(child);
-    return child;
-  }
-  insertBefore(child, refNode) {
-    if (child.parentElement) {
-      const prevIdx = child.parentElement.children.indexOf(child);
-      if (prevIdx !== -1) child.parentElement.children.splice(prevIdx, 1);
-    }
-    child.parentElement = this;
-    child.isConnected = true;
-    if (!refNode) {
-      this.children.push(child);
-      return child;
-    }
-    const idx = this.children.indexOf(refNode);
-    if (idx === -1) this.children.push(child);
-    else this.children.splice(idx, 0, child);
-    return child;
-  }
-  get nextSibling() {
-    if (!this.parentElement) return null;
-    const idx = this.parentElement.children.indexOf(this);
-    return idx >= 0 && idx + 1 < this.parentElement.children.length
-      ? this.parentElement.children[idx + 1]
-      : null;
-  }
-  get nextElementSibling() {
-    return this.nextSibling;
-  }
-  get previousElementSibling() {
-    if (!this.parentElement) return null;
-    const idx = this.parentElement.children.indexOf(this);
-    return idx > 0 ? this.parentElement.children[idx - 1] : null;
-  }
-  getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
-  setAttribute(k, v) { this.attrs[k] = String(v); if (k === "id") this.id = String(v); }
-  removeAttribute(k) { delete this.attrs[k]; if (k === "id") this.id = ""; }
-  addEventListener(type, fn) {
-    if (!this.listeners.has(type)) this.listeners.set(type, []);
-    this.listeners.get(type).push(fn);
-  }
-  dispatchEvent(evt) {
-    const e = {
-      ...evt,
-      target: evt.target || this,
-      defaultPrevented: false,
-      _stopped: false,
-      preventDefault() { this.defaultPrevented = true; },
-      stopPropagation() { this._stopped = true; },
-      stopImmediatePropagation() { this._stopped = true; },
-    };
-    if (evt.type === "click" || evt.type === "keydown" || evt.type === "submit") {
-      for (const fn of docCaptureListeners.get(evt.type) || []) {
-        fn(e);
-        if (e._stopped) return !e.defaultPrevented;
-      }
-    }
-    for (const fn of this.listeners.get(evt.type) || []) {
-      fn(e);
-      if (e._stopped) break;
-    }
-    return !e.defaultPrevented;
-  }
-  focus() { this._focused = true; }
-  click() {
-    if (this.disabled) return;
-    this.clicked += 1;
-    this.dispatchEvent({ type: "click" });
-  }
-  getBoundingClientRect() { return { left: 0, top: 0, width: 300, height: 40 }; }
-  closest(sel) {
-    let cur = this;
-    while (cur) {
-      if (sel.startsWith("#") && cur.id === sel.slice(1)) return cur;
-      if (sel.startsWith(".") && cur.classList.contains(sel.slice(1))) return cur;
-      if (sel === "button" && cur.tagName === "BUTTON") return cur;
-      if (sel === "form" && cur.tagName === "FORM") return cur;
-      if (sel === "fieldset" && cur.tagName === "FIELDSET") return cur;
-      if (sel === "details" && cur.tagName === "DETAILS") return cur;
-      if (sel === '[data-message-role="assistant"]' && cur.getAttribute("data-message-role") === "assistant") return cur;
-      cur = cur.parentElement;
-    }
-    return null;
-  }
-  matches(sel) {
-    if (sel === 'button[aria-keyshortcuts*="Alt+Enter"]') {
-      return this.tagName === "BUTTON" && (this.getAttribute("aria-keyshortcuts") || "").includes("Alt+Enter");
-    }
-    return false;
-  }
-  contains(other) {
-    let cur = other;
-    while (cur) {
-      if (cur === this) return true;
-      cur = cur.parentElement;
-    }
-    return false;
-  }
-  querySelectorAll(sel) {
-    const out = [];
-    const visit = (node) => {
-      for (const ch of node.children) {
-        if (sel === "button") {
-          if (ch.tagName === "BUTTON") out.push(ch);
-        } else if (sel === "button:not([disabled])") {
-          if (ch.tagName === "BUTTON" && !ch.disabled) out.push(ch);
-        } else if (sel === ".chat-composer-run-label") {
-          if (ch.classList.contains("chat-composer-run-label")) out.push(ch);
-        } else if (sel === ".markdown-body") {
-          if (ch.classList.contains("markdown-body")) out.push(ch);
-        } else if (sel === ".markdown-user-message") {
-          if (ch.classList.contains("markdown-user-message")) out.push(ch);
-        } else if (sel === ".markdown-custom-message") {
-          if (ch.classList.contains("markdown-custom-message")) out.push(ch);
-        } else if (sel === "textarea.chat-input-textarea") {
-          if (ch.tagName === "TEXTAREA" && ch.classList.contains("chat-input-textarea")) out.push(ch);
-        } else if (sel === "textarea") {
-          if (ch.tagName === "TEXTAREA") out.push(ch);
-        } else if (sel === ".chat-composer-row") {
-          if (ch.classList.contains("chat-composer-row")) out.push(ch);
-        } else if (sel === 'button[data-top-panel-button="tools"]') {
-          if (ch.tagName === "BUTTON" && ch.getAttribute("data-top-panel-button") === "tools") out.push(ch);
-        } else if (sel === 'button[data-mobile-toolbar-action="tools"]') {
-          if (ch.tagName === "BUTTON" && ch.getAttribute("data-mobile-toolbar-action") === "tools") out.push(ch);
-        } else if (sel.startsWith("#")) {
-          if (ch.id === sel.slice(1)) out.push(ch);
-        }
-        visit(ch);
-      }
-    };
-    visit(this);
-    return out;
-  }
-  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
-}
+const docCaptureListeners = new Map();
+const FakeEl = createFakeElClass({ docCaptureListeners });
 
 const body = new FakeEl("body");
 const topBar = new FakeEl("div", { class: "top-bar" });
@@ -279,7 +125,6 @@ function makeComposerMode(mode) {
   return { stopBtn, steerBtn, followUpBtn };
 }
 
-const docCaptureListeners = new Map();
 const fetchCalls = [];
 let nextFinalSttResolver = null;
 const sandbox = {
@@ -1016,18 +861,7 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
   process.exit(1);
 });
 """
-    harness_file = tmp_path / "harness.cjs"
-    harness_file.write_text(harness, encoding="utf-8")
-    proc = subprocess.run(
-        ["node", str(harness_file), str(_EXT_JS)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-        timeout=15,
-    )
-    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-    assert "JS_EXTENSION_TESTS_OK" in proc.stdout
+    _run_node_harness(tmp_path, "harness.cjs", harness, "JS_EXTENSION_TESTS_OK")
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
@@ -1036,110 +870,8 @@ def test_replay_switch_while_speaking_keeps_stop_icon_and_can_stop(tmp_path):
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
-
-class FakeEl {
-  constructor(tag, attrs = {}) {
-    this.tagName = tag.toUpperCase();
-    this.attrs = { ...attrs };
-    this.children = [];
-    this.parentElement = null;
-    this.style = {};
-    this.classList = {
-      _set: new Set((attrs.class || "").split(/\s+/).filter(Boolean)),
-      add(...xs) { xs.forEach((x) => this._set.add(x)); },
-      remove(...xs) { xs.forEach((x) => this._set.delete(x)); },
-      toggle(x, force) {
-        const has = this._set.has(x);
-        const next = force === undefined ? !has : Boolean(force);
-        if (next) this._set.add(x); else this._set.delete(x);
-        return next;
-      },
-      contains(x) { return this._set.has(x); },
-    };
-    this.id = attrs.id || "";
-    this.textContent = attrs.textContent || "";
-    this.innerHTML = "";
-    this.listeners = new Map();
-    this.isConnected = true;
-  }
-  get className() { return [...this.classList._set].join(" "); }
-  set className(v) { this.classList._set = new Set(String(v || "").split(/\s+/).filter(Boolean)); }
-  appendChild(child) {
-    if (child.parentElement) {
-      const i = child.parentElement.children.indexOf(child);
-      if (i !== -1) child.parentElement.children.splice(i, 1);
-    }
-    child.parentElement = this;
-    child.isConnected = true;
-    this.children.push(child);
-    return child;
-  }
-  insertBefore(child, refNode) {
-    if (child.parentElement) {
-      const i = child.parentElement.children.indexOf(child);
-      if (i !== -1) child.parentElement.children.splice(i, 1);
-    }
-    child.parentElement = this;
-    child.isConnected = true;
-    if (!refNode) { this.children.push(child); return child; }
-    const idx = this.children.indexOf(refNode);
-    if (idx === -1) this.children.push(child);
-    else this.children.splice(idx, 0, child);
-    return child;
-  }
-  get nextSibling() {
-    if (!this.parentElement) return null;
-    const i = this.parentElement.children.indexOf(this);
-    return i >= 0 && i + 1 < this.parentElement.children.length ? this.parentElement.children[i + 1] : null;
-  }
-  get nextElementSibling() { return this.nextSibling; }
-  getAttribute(k) { return this.attrs[k] ?? null; }
-  setAttribute(k, v) { this.attrs[k] = String(v); if (k === "id") this.id = String(v); }
-  removeAttribute(k) { delete this.attrs[k]; }
-  addEventListener(type, fn) {
-    if (!this.listeners.has(type)) this.listeners.set(type, []);
-    this.listeners.get(type).push(fn);
-  }
-  click() {
-    for (const fn of this.listeners.get("click") || []) fn({ preventDefault() {}, stopPropagation() {} });
-  }
-  contains(el) {
-    let cur = el;
-    while (cur) {
-      if (cur === this) return true;
-      cur = cur.parentElement;
-    }
-    return false;
-  }
-  closest(sel) {
-    let cur = this;
-    while (cur) {
-      if (sel.startsWith("#") && cur.id === sel.slice(1)) return cur;
-      const attrMatch = sel.match(/^\[([^=\]]+)="([^"]*)"\]$/);
-      if (attrMatch && cur.attrs[attrMatch[1]] === attrMatch[2]) return cur;
-      if (sel.toUpperCase() === cur.tagName) return cur;
-      cur = cur.parentElement;
-    }
-    return null;
-  }
-  querySelectorAll(sel) {
-    const out = [];
-    const visit = (node) => {
-      for (const ch of node.children || []) {
-        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
-        else if (sel === ".markdown-body" && ch.classList.contains("markdown-body")) out.push(ch);
-        visit(ch);
-      }
-    };
-    visit(this);
-    return out;
-  }
-  querySelector(sel) {
-    if (!this._stubs) this._stubs = new Map();
-    if (!this._stubs.has(sel)) this._stubs.set(sel, new FakeEl("div"));
-    return this._stubs.get(sel);
-  }
-}
+const { createFakeElClass } = require(process.argv[3]);
+const FakeEl = createFakeElClass({ stubQuerySelector: true });
 
 const body = new FakeEl("body");
 const head = new FakeEl("head");
@@ -1297,18 +1029,7 @@ const flush = () => new Promise((r) => setTimeout(r, 15));
   process.exit(1);
 });
 """
-    harness_file = tmp_path / "replay_switch.cjs"
-    harness_file.write_text(harness, encoding="utf-8")
-    proc = subprocess.run(
-        ["node", str(harness_file), str(_EXT_JS)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-        timeout=15,
-    )
-    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-    assert "REPLAY_SWITCH_TEST_OK" in proc.stdout
+    _run_node_harness(tmp_path, "replay_switch.cjs", harness, "REPLAY_SWITCH_TEST_OK")
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
@@ -1317,66 +1038,8 @@ def test_replay_streams_pcm_and_caches_last_10_audios(tmp_path):
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
-
-class FakeEl {
-  constructor(tag, attrs = {}) {
-    this.tagName = tag.toUpperCase();
-    this.attrs = { ...attrs };
-    this.children = [];
-    this.parentElement = null;
-    this.style = {};
-    this.classList = {
-      _set: new Set((attrs.class || "").split(/\s+/).filter(Boolean)),
-      add(...xs) { xs.forEach((x) => this._set.add(x)); },
-      remove(...xs) { xs.forEach((x) => this._set.delete(x)); },
-      toggle(x, force) {
-        const has = this._set.has(x);
-        const next = force === undefined ? !has : Boolean(force);
-        if (next) this._set.add(x); else this._set.delete(x);
-        return next;
-      },
-      contains(x) { return this._set.has(x); },
-    };
-    this.id = attrs.id || "";
-    this.textContent = attrs.textContent || "";
-    this.innerHTML = "";
-    this.listeners = new Map();
-    this.isConnected = true;
-  }
-  get className() { return [...this.classList._set].join(" "); }
-  set className(v) { this.classList._set = new Set(String(v || "").split(/\s+/).filter(Boolean)); }
-  appendChild(ch) { ch.parentElement = this; this.children.push(ch); return ch; }
-  insertBefore(ch, ref) {
-    ch.parentElement = this;
-    const i = ref ? this.children.indexOf(ref) : -1;
-    if (i === -1) this.children.push(ch);
-    else this.children.splice(i, 0, ch);
-    return ch;
-  }
-  get nextSibling() {
-    if (!this.parentElement) return null;
-    const i = this.parentElement.children.indexOf(this);
-    return i >= 0 && i + 1 < this.parentElement.children.length ? this.parentElement.children[i + 1] : null;
-  }
-  get nextElementSibling() { return this.nextSibling; }
-  getAttribute(k) { return this.attrs[k] ?? null; }
-  setAttribute(k, v) { this.attrs[k] = String(v); if (k === "id") this.id = String(v); }
-  removeAttribute(k) { delete this.attrs[k]; }
-  addEventListener(type, fn) {
-    if (!this.listeners.has(type)) this.listeners.set(type, []);
-    this.listeners.get(type).push(fn);
-  }
-  click() {
-    for (const fn of this.listeners.get("click") || []) fn({ preventDefault() {}, stopPropagation() {} });
-  }
-  closest() { return null; }
-  querySelectorAll() { return []; }
-  querySelector() {
-    if (!this._stubs) this._stubs = new Map();
-    if (!this._stubs.has("x")) this._stubs.set("x", new FakeEl("div"));
-    return new FakeEl("div");
-  }
-}
+const { createFakeElClass } = require(process.argv[3]);
+const FakeEl = createFakeElClass({ stubQuerySelector: true });
 
 const body = new FakeEl("body");
 const document = {
@@ -1654,18 +1317,7 @@ const wait = (ms = 35) => new Promise((r) => setTimeout(r, ms));
   process.exit(1);
 });
 """
-    harness_file = tmp_path / "replay_stream_cache.cjs"
-    harness_file.write_text(harness, encoding="utf-8")
-    proc = subprocess.run(
-        ["node", str(harness_file), str(_EXT_JS)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-        timeout=15,
-    )
-    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-    assert "REPLAY_STREAM_AND_CACHE_OK" in proc.stdout
+    _run_node_harness(tmp_path, "replay_stream_cache.cjs", harness, "REPLAY_STREAM_AND_CACHE_OK")
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
@@ -1674,87 +1326,8 @@ def test_extract_message_text_and_js_splitter_preserve_blocks(tmp_path):
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
-
-function textNode(value) {
-  return { nodeType: 3, nodeValue: value };
-}
-
-class FakeEl {
-  constructor(tag, attrs = {}, childNodes = []) {
-    this.nodeType = 1;
-    this.tagName = tag.toUpperCase();
-    this.attrs = { ...attrs };
-    this.id = attrs.id || "";
-    this.parentElement = null;
-    this.style = {};
-    this.classList = {
-      _set: new Set((attrs.class || "").split(/\s+/).filter(Boolean)),
-      add(...xs) { xs.forEach((x) => this._set.add(x)); },
-      remove(...xs) { xs.forEach((x) => this._set.delete(x)); },
-      toggle(x, force) {
-        const has = this._set.has(x);
-        const next = force === undefined ? !has : Boolean(force);
-        if (next) this._set.add(x); else this._set.delete(x);
-        return next;
-      },
-      contains(x) { return this._set.has(x); },
-    };
-    this.children = [];
-    this.childNodes = [];
-    for (const ch of childNodes) {
-      this.childNodes.push(ch);
-      if (ch && ch.nodeType === 1) {
-        ch.parentElement = this;
-        this.children.push(ch);
-      }
-    }
-    this.innerHTML = "";
-    this.textContent = childNodes
-      .map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent || ""))
-      .join("");
-  }
-  get className() { return [...this.classList._set].join(" "); }
-  set className(v) { this.classList._set = new Set(String(v || "").split(/\s+/).filter(Boolean)); }
-  appendChild(ch) {
-    ch.parentElement = this;
-    this.children.push(ch);
-    this.childNodes.push(ch);
-    return ch;
-  }
-  getAttribute(k) { return this.attrs[k] ?? null; }
-  setAttribute(k, v) { this.attrs[k] = String(v); if (k === "id") this.id = String(v); }
-  removeAttribute(k) { delete this.attrs[k]; }
-  addEventListener() {}
-  contains(other) {
-    let cur = other;
-    while (cur) { if (cur === this) return true; cur = cur.parentElement; }
-    return false;
-  }
-  closest(sel) {
-    let cur = this;
-    while (cur) {
-      if (sel.startsWith("#") && cur.id === sel.slice(1)) return cur;
-      const m = sel.match(/^\[([^=\]]+)="([^"]*)"\]$/);
-      if (m && cur.attrs[m[1]] === m[2]) return cur;
-      if (sel.toUpperCase() === cur.tagName) return cur;
-      cur = cur.parentElement;
-    }
-    return null;
-  }
-  querySelectorAll(sel) {
-    const out = [];
-    const visit = (n) => {
-      for (const ch of n.children || []) {
-        if (sel === ".markdown-body" && ch.classList.contains("markdown-body")) out.push(ch);
-        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
-        visit(ch);
-      }
-    };
-    visit(this);
-    return out;
-  }
-  querySelector() { return new FakeEl("div"); }
-}
+const { createFakeElClass, textNode } = require(process.argv[3]);
+const FakeEl = createFakeElClass({ stubQuerySelector: true });
 
 const body = new FakeEl("body");
 const sandbox = {
@@ -1824,18 +1397,7 @@ assert.deepEqual(all, [
 
 console.log("EXTRACT_AND_SPLITTER_OK");
 """
-    harness_file = tmp_path / "extract_splitter.cjs"
-    harness_file.write_text(harness, encoding="utf-8")
-    proc = subprocess.run(
-        ["node", str(harness_file), str(_EXT_JS)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-        timeout=15,
-    )
-    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-    assert "EXTRACT_AND_SPLITTER_OK" in proc.stdout
+    _run_node_harness(tmp_path, "extract_splitter.cjs", harness, "EXTRACT_AND_SPLITTER_OK")
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
@@ -1844,28 +1406,8 @@ def test_shared_worker_agent_events_trigger_spoken_replies(tmp_path):
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
-
-class FakeEl {
-  constructor(tag) {
-    this.tagName = String(tag || "div").toUpperCase();
-    this.children = [];
-    this.parentElement = null;
-    this.style = {};
-    this.classList = { add() {}, remove() {}, toggle() {}, contains() { return false; } };
-    this.isConnected = true;
-    this.attrs = {};
-  }
-  appendChild(ch) { ch.parentElement = this; ch.isConnected = true; this.children.push(ch); return ch; }
-  insertBefore(ch, ref) { ch.parentElement = this; ch.isConnected = true; this.children.push(ch); return ch; }
-  getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
-  setAttribute(k, v) { this.attrs[k] = String(v); }
-  removeAttribute(k) { delete this.attrs[k]; }
-  addEventListener() {}
-  removeEventListener() {}
-  closest() { return null; }
-  querySelector() { return new FakeEl("button"); }
-  querySelectorAll() { return []; }
-}
+const { createFakeElClass } = require(process.argv[3]);
+const FakeEl = createFakeElClass({ stubQuerySelector: true });
 
 const body = new FakeEl("body");
 const sentToWorker = [];
@@ -2100,15 +1642,168 @@ ext.state.speakEnabled = true;
   process.exit(1);
 });
 """
-    harness_file = tmp_path / "shared_worker.cjs"
-    harness_file.write_text(harness, encoding="utf-8")
-    proc = subprocess.run(
-        ["node", str(harness_file), str(_EXT_JS)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-        timeout=15,
+    _run_node_harness(tmp_path, "shared_worker.cjs", harness, "SHARED_WORKER_OK")
+
+
+def test_extension_module_order_matches_files_and_rejects_unknown():
+    actual = sorted(p.name for p in EXTENSION_MODULES_DIR.glob("*.js"))
+    assert actual == sorted(EXTENSION_MODULE_ORDER)
+    bundle = build_extension_js()
+    assert bundle.startswith(b"/* Wilhelm")
+    assert b"window.__wkHostExtension" in bundle
+    with pytest.raises(ValueError, match="Unknown extension module"):
+        build_extension_js(["../gateway.py"])
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_pure_modules_load_in_isolation(tmp_path):
+    splitter_src = (EXTENSION_MODULES_DIR / "sentence-splitter.js").read_text(encoding="utf-8")
+    msg_src = (EXTENSION_MODULES_DIR / "message-text.js").read_text(encoding="utf-8")
+    dom_src = (EXTENSION_MODULES_DIR / "dom-utils.js").read_text(encoding="utf-8")
+    harness = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const { createFakeElClass, textNode } = require(process.argv[3]);
+const FakeEl = createFakeElClass();
+
+// Load pure modules without main.js, document.body bootstrap, or shared state.
+const ctx = vm.createContext({
+  window: {},
+  String, Array, Set, RegExp, Math, Object, JSON,
+  console,
+});
+vm.runInContext(fs.readFileSync(process.argv[4], "utf8"), ctx);
+vm.runInContext(fs.readFileSync(process.argv[5], "utf8"), ctx);
+vm.runInContext(fs.readFileSync(process.argv[6], "utf8"), ctx);
+
+const { SentenceSplitter, extractSpeakableElementText, escapeHtml, clamp } = vm.runInContext(
+  "({ SentenceSplitter, extractSpeakableElementText, escapeHtml, clamp })",
+  ctx
+);
+assert.equal(clamp(20, 0, 10), 10);
+assert.equal(escapeHtml('<b>"x"</b>'), "&lt;b&gt;&quot;x&quot;&lt;/b&gt;");
+
+const splitter = new SentenceSplitter();
+assert.deepEqual([...splitter.feed("Dr. Smith said hello. Next")], ["Dr. Smith said hello."]);
+assert.deepEqual([...splitter.flush()], ["Next"]);
+
+const el = new FakeEl("div", {}, [
+  new FakeEl("p", {}, [textNode("First")]),
+  new FakeEl("pre", {}, [textNode("secret code()")]),
+  new FakeEl("p", {}, [textNode("Second")]),
+]);
+assert.equal(extractSpeakableElementText(el), "First\n\n(code omitted)\n\nSecond");
+console.log("PURE_MODULES_ISOLATED_OK");
+"""
+    s_file = tmp_path / "sentence-splitter.js"
+    m_file = tmp_path / "message-text.js"
+    d_file = tmp_path / "dom-utils.js"
+    s_file.write_text(splitter_src, encoding="utf-8")
+    m_file.write_text(msg_src, encoding="utf-8")
+    d_file.write_text(dom_src, encoding="utf-8")
+    _run_node_harness(
+        tmp_path,
+        "isolated_pure.cjs",
+        harness,
+        "PURE_MODULES_ISOLATED_OK",
+        extra_args=[str(s_file), str(m_file), str(d_file)],
     )
-    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-    assert "SHARED_WORKER_OK" in proc.stdout
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_tts_queue_on_clear_hook_and_adapter_callbacks(tmp_path):
+    tts_src = (EXTENSION_MODULES_DIR / "tts-queue.js").read_text(encoding="utf-8")
+    adapter_src = (EXTENSION_MODULES_DIR / "pi-web-adapter.js").read_text(encoding="utf-8")
+    harness = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+const events = [];
+const fetchCalls = [];
+class FakeEventSource {
+  constructor(url) {
+    this.url = url;
+    this._listeners = new Map();
+  }
+  addEventListener(t, fn) {
+    if (!this._listeners.has(t)) this._listeners.set(t, []);
+    this._listeners.get(t).push(fn);
+  }
+  emit(t, evt) {
+    for (const fn of this._listeners.get(t) || []) fn(evt);
+  }
+}
+FakeEventSource.CONNECTING = 0;
+FakeEventSource.OPEN = 1;
+FakeEventSource.CLOSED = 2;
+
+const win = {
+  EventSource: FakeEventSource,
+  fetch: async (url, init) => { fetchCalls.push({ url, init }); return { ok: true }; },
+};
+const ctx = vm.createContext({
+  window: win,
+  fetch: win.fetch,
+  document: { querySelectorAll: () => [] },
+  apiJson: async () => ({ ok: true, data: {} }),
+  Set, Map, JSON, String, Number, Math, Array, Object, Promise, Error, decodeURIComponent,
+  console,
+});
+vm.runInContext(fs.readFileSync(process.argv[4], "utf8"), ctx);
+vm.runInContext(fs.readFileSync(process.argv[5], "utf8"), ctx);
+
+const { TtsQueue, buildReplayCacheKey, installAgentEventInterceptors } = vm.runInContext(
+  "({ TtsQueue, buildReplayCacheKey, installAgentEventInterceptors })",
+  ctx
+);
+
+let cleared = 0;
+const q = new TtsQueue(() => {}, () => {}, () => { cleared += 1; });
+q.clear();
+assert.equal(cleared, 1);
+assert.notEqual(
+  buildReplayCacheKey("hi", { voiceChoice: "en", engine: "piper" }),
+  buildReplayCacheKey("hi", { voiceChoice: "de", engine: "piper" })
+);
+
+installAgentEventInterceptors({
+  onStreamOpen: (sid) => events.push(["open", sid]),
+  onEvent: (sid, payload) => events.push(["event", sid, payload.type]),
+  onCwd: (cwd) => events.push(["cwd", cwd]),
+  onCommand: (cmd) => events.push(["cmd", cmd.type]),
+});
+
+const es = new win.EventSource("/api/agent/abc-1/events");
+es.emit("message", { data: JSON.stringify({ type: "agent_start" }) });
+
+(async () => {
+  await win.fetch("/api/agent/abc-1", {
+    method: "POST",
+    body: JSON.stringify({ type: "abort", cwd: "/repo" }),
+  });
+  assert.deepEqual(events, [
+    ["open", "abc-1"],
+    ["event", "abc-1", "agent_start"],
+    ["cwd", "/repo"],
+    ["cmd", "abort"],
+  ]);
+  assert.equal(fetchCalls.length, 1);
+  console.log("BOUNDARY_CALLBACKS_OK");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    t_file = tmp_path / "tts-queue.js"
+    a_file = tmp_path / "pi-web-adapter.js"
+    t_file.write_text(tts_src, encoding="utf-8")
+    a_file.write_text(adapter_src, encoding="utf-8")
+    _run_node_harness(
+        tmp_path,
+        "boundary_callbacks.cjs",
+        harness,
+        "BOUNDARY_CALLBACKS_OK",
+        extra_args=[str(t_file), str(a_file)],
+    )
